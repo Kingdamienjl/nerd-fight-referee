@@ -1,4 +1,11 @@
-"""Proactive automated production duels with Discord Webhook broadcasting."""
+"""Proactive automated production duels with Discord Webhook broadcasting.
+
+Fight path is the standard serving path (smoke -> stomp prefilter ->
+cache-first judge), so an already-cached pair serves instantly with zero
+Ollama/VRAM load and a new pair judges live once, then stores for the
+next asker. Stomps are never cached, by the same rule as the Discord
+and web call sites.
+"""
 import argparse
 import asyncio
 import json
@@ -8,8 +15,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from battlebot.common.db import connect_database
+from battlebot.fight.cached_judge import judge_fight_packet_cached
 from battlebot.fight.llm_judge import judge_fight_packet
 from battlebot.fight.personality import details
+from battlebot.fight.smoke_judge import smoke_judge_packet
+from battlebot.fight.tier_utils import maybe_stomp_decision
 from battlebot.profiles.fight_packet import build_fight_packet
 from battlebot.web.webhook import build_discord_webhook_payload, dispatch_discord_webhook
 
@@ -55,7 +65,22 @@ async def run(args):
                 if packet.get("errors"):
                     report.append({"pair": [first, second], "profile_errors": packet["errors"]})
                     continue
-                decision = await judge_fight_packet(packet)
+                smoke_result = smoke_judge_packet(packet)
+                stomp_decision = maybe_stomp_decision(packet)
+                if stomp_decision is not None:
+                    decision = stomp_decision
+                    LOGGER.info("Stomp prefilter: %s vs %s (no LLM calls)", first, second)
+                else:
+                    decision = await judge_fight_packet_cached(
+                        packet, smoke_result, judge_fn=judge_fight_packet
+                    )
+                    if (decision.get("diagnostics") or {}).get("cache_hit"):
+                        LOGGER.info(
+                            "Cache hit: %s vs %s (row %s)",
+                            first,
+                            second,
+                            (decision.get("diagnostics") or {}).get("cache_row_id"),
+                        )
                 sections = details(decision, packet)
                 decision["sections"] = sections
                 report.append({
