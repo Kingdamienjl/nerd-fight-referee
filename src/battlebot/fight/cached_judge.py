@@ -16,7 +16,14 @@ cached and never served from cache. For a non-stomp fight:
    rewritten. A real draft goes through the cloud rewrite
    (checker-gated, max 3, Gemini-first/DeepSeek-overflow); success maps
    the rewritten narration onto the draft decision and stores the row
-   best-effort. Any rewrite/DB failure serves the local draft.
+   best-effort. The store is an upsert on the pair-level key: when a
+   stale row already exists for the pair (same fighters/forms/prompt
+   version, older profile hashes), the fresh result REPLACES it in
+   place (same row id, hit count reset) instead of being dropped --
+   otherwise a hash change would block re-caching forever, since the
+   fetch only matches current hashes while the old insert conflicted
+   on the pair key and did nothing. Any rewrite/DB failure serves the
+   local draft.
 
 The wrapper never fails a fight: every cache/DB/rewrite error degrades
 to the local draft decision.
@@ -58,7 +65,16 @@ _INSERT_SQL = """INSERT INTO cached_fight_results
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15::jsonb)
            ON CONFLICT (fighter_a, form_a, fighter_b, form_b,
                         energy_equalization, arena, prep_time, prompt_version)
-           DO NOTHING"""
+           DO UPDATE SET profile_hash_a = EXCLUDED.profile_hash_a,
+                         profile_hash_b = EXCLUDED.profile_hash_b,
+                         verdict_winner = EXCLUDED.verdict_winner,
+                         difficulty = EXCLUDED.difficulty,
+                         confidence = EXCLUDED.confidence,
+                         draft_json = EXCLUDED.draft_json,
+                         rewritten_json = EXCLUDED.rewritten_json,
+                         hit_count = 0,
+                         last_served_at = NULL,
+                         created_at = now()"""
 
 _BUMP_SQL = ("UPDATE cached_fight_results "
              "SET hit_count = hit_count + 1, last_served_at = now() "

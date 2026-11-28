@@ -28,6 +28,7 @@ import json
 import logging
 from typing import Any
 
+from battlebot.fight.cached_judge import form_name_for_contender
 from battlebot.fight.rewrite_check import check_rewrite
 from battlebot.fight.rewrite_prompt import PROMPT_VERSION
 
@@ -52,6 +53,9 @@ CACHE_ROWS_SQL = """SELECT id, fighter_a, form_a, fighter_b, form_b,
     FROM cached_fight_results ORDER BY id"""
 
 LIVE_HASHES_SQL = """SELECT character_id, profile_hash
+    FROM character_profiles WHERE character_id = ANY($1)"""
+
+LIVE_FORMS_SQL = """SELECT character_id, profile_json->'variant' AS variant
     FROM character_profiles WHERE character_id = ANY($1)"""
 
 DISPLAY_NAMES_SQL = """SELECT id, canonical_name
@@ -108,6 +112,54 @@ async def fetch_live_hashes(conn: Any, fighter_ids: list[str]) -> dict[str, str 
         return {}
     rows = await conn.fetch(LIVE_HASHES_SQL, fighter_ids)
     return {r["character_id"]: r["profile_hash"] for r in rows}
+
+
+async def fetch_live_forms(conn: Any, fighter_ids: list[str]) -> dict[str, str | None]:
+    """Current cache-key form per fighter (same rule as the serving
+    path: default variant -> "base", else the variant name).
+
+    Returns None for a fighter with no live profile row -- the caller
+    must not call such a row orphaned, it is missing, which
+    stale_check already reports.
+    """
+    if not fighter_ids:
+        return {}
+    rows = await conn.fetch(LIVE_FORMS_SQL, fighter_ids)
+    forms: dict[str, str | None] = {}
+    for r in rows:
+        variant = r.get("variant")
+        if not isinstance(variant, dict):
+            variant = {}
+        forms[r["character_id"]] = form_name_for_contender({"variant": variant})
+    return forms
+
+
+def orphan_check(row: dict[str, Any], live_forms: dict[str, str | None]) -> list[str]:
+    """Form-drift findings for one row (empty = the row's pair key is
+    still what a live request would produce).
+
+    A row is orphaned when either stored form differs from the live
+    form for that fighter: no live request can ever produce this row's
+    key again, so it can neither serve nor be re-cached in place -- it
+    is dead weight, not a blocked re-cache. A missing fighter (no live
+    form) is NOT orphaned here; stale_check reports it as missing.
+    """
+    findings: list[str] = []
+    for side, fighter_key, form_key in (
+        ("a", "fighter_a", "form_a"),
+        ("b", "fighter_b", "form_b"),
+    ):
+        fighter = row.get(fighter_key)
+        if fighter is None:
+            continue
+        live = live_forms.get(str(fighter))
+        if live is None:
+            continue
+        if str(row.get(form_key)) != str(live):
+            findings.append(
+                f"orphaned_form_{side}:stored={row.get(form_key)} live={live}"
+            )
+    return findings
 
 
 def stale_check(row: dict[str, Any], live_hashes: dict[str, str | None]) -> list[str]:
@@ -279,10 +331,12 @@ async def audit_cache(
         {str(r.get(f)) for r in rows for f in ("fighter_a", "fighter_b") if r.get(f)}
     )
     live_hashes = await fetch_live_hashes(conn, fighter_ids)
+    live_forms = await fetch_live_forms(conn, fighter_ids)
     display_rows = await conn.fetch(DISPLAY_NAMES_SQL, fighter_ids)
     display_names = {r["id"]: r["canonical_name"] for r in display_rows}
     checker_failed: list[dict[str, Any]] = []
     stale: list[dict[str, Any]] = []
+    orphaned: list[dict[str, Any]] = []
     for row in rows:
         checked = check_cached_row(row)
         if checked["fail"]:
@@ -296,13 +350,23 @@ async def audit_cache(
             )
         findings = stale_check(row, live_hashes)
         if findings:
-            stale.append(
-                {
-                    "row_id": row.get("id"),
-                    "pair": f"{row.get('fighter_a')} vs {row.get('fighter_b')}",
-                    "findings": findings,
-                }
-            )
+            # A stale row whose pair key can never be produced by a
+            # live request (form drift) is orphaned, not blocked: the
+            # serving path already stores fresh results under the new
+            # key, so this row can neither serve nor be re-cached in
+            # place. It is reported separately so "stale" keeps meaning
+            # "same key, changed hash -- re-cache will replace it".
+            entry = {
+                "row_id": row.get("id"),
+                "pair": f"{row.get('fighter_a')} vs {row.get('fighter_b')}",
+                "findings": findings,
+            }
+            orphan_findings = orphan_check(row, live_forms)
+            if orphan_findings:
+                entry["orphan"] = orphan_findings
+                orphaned.append(entry)
+            else:
+                stale.append(entry)
     rejudged: list[dict[str, Any]] = []
     disagreements: list[dict[str, Any]] = []
     rejudge_errors: list[dict[str, Any]] = []
@@ -330,6 +394,7 @@ async def audit_cache(
         "rows_checked": len(rows),
         "checker_failed": checker_failed,
         "stale": stale,
+        "orphaned": orphaned,
         "rejudge_sampled": len(rejudged) + len(rejudge_errors),
         "rejudged": rejudged,
         "disagreements": disagreements,

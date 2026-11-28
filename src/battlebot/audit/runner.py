@@ -63,6 +63,7 @@ async def run_audit(
         "cache_rows_checked": cache["rows_checked"],
         "cache_checker_failed": len(cache["checker_failed"]),
         "cache_stale": len(cache["stale"]),
+        "cache_orphaned": len(cache.get("orphaned") or []),
         "cache_rejudged": len(cache["rejudged"]),
         "cache_disagreements": len(cache["disagreements"]),
         "cache_rejudge_errors": len(cache["rejudge_errors"]),
@@ -99,6 +100,7 @@ def format_report(results: dict[str, Any]) -> str:
         f"- Cache rows checked: {c['cache_rows_checked']}",
         f"- Cache checker failures: {c['cache_checker_failed']}",
         f"- Cache stale rows: {c['cache_stale']}",
+        f"- Cache orphaned rows: {c.get('cache_orphaned', 0)} (pair key no live request produces; dead weight, not blocking)",
         (
             f"- Cache re-judged: {c['cache_rejudged']} "
             f"({c['cache_disagreements']} disagreements, "
@@ -128,6 +130,14 @@ def format_report(results: dict[str, Any]) -> str:
     for row in cache["stale"]:
         lines.append(f"- row {row['row_id']} ({row['pair']}): {', '.join(row['findings'])}")
     if not cache["stale"]:
+        lines.append("- (none)")
+    lines += ["", "## Orphaned cache rows", ""]
+    for row in cache.get("orphaned") or []:
+        lines.append(
+            f"- row {row['row_id']} ({row['pair']}): {', '.join(row['findings'])}"
+            + (f" [{'; '.join(row['orphan'])}]" if row.get("orphan") else "")
+        )
+    if not cache.get("orphaned"):
         lines.append("- (none)")
     lines += ["", "## Cache re-judge disagreements", ""]
     for row in cache["disagreements"]:
@@ -184,7 +194,8 @@ def summarize(results: dict[str, Any]) -> str:
     return (
         f"Audit {results['date']}: {c['cache_rows_checked']} cached rows "
         f"checked — {c['cache_checker_failed']} checker failures, "
-        f"{c['cache_stale']} stale, {c['cache_rejudged']} re-judged with "
+        f"{c['cache_stale']} stale, {c.get('cache_orphaned', 0)} orphaned, "
+        f"{c['cache_rejudged']} re-judged with "
         f"{c['cache_disagreements']} disagreements "
         f"({c['cache_rejudge_errors']} re-judge errors); "
         f"{c['profiles_audited']} most-fought profiles audited — "
