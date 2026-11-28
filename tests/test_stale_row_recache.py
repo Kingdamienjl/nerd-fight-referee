@@ -352,8 +352,14 @@ class _FakeAuditConn:
         if "FROM cached_fight_results ORDER BY id" in text:
             return [dict(r) for r in self._rows]
         if "profile_json->'variant'" in text:
+            # asyncpg returns a jsonb column as a JSON *string*, not a
+            # dict -- the fake must match production, or the tests pass
+            # while the audit silently reports 0 orphaned live.
             return [
-                {"character_id": k, "variant": v}
+                {
+                    "character_id": k,
+                    "variant": json.dumps(v) if isinstance(v, dict) else v,
+                }
                 for k, v in self._forms.items()
             ]
         if "FROM character_profiles" in text:
@@ -401,6 +407,24 @@ async def test_audit_form_drifted_row_is_orphaned_not_stale():
     assert out["stale"] == []
     assert [r["row_id"] for r in out["orphaned"]] == [1]
     assert any("orphaned_form_a" in f for f in out["orphaned"][0]["orphan"])
+
+
+async def test_audit_hash_clean_form_drifted_row_is_orphaned():
+    """Row-31 shape: hashes match live, but the stored form drifted.
+    The row is orphaned even though nothing is hash-stale -- orphan
+    detection must run on every row, not only hash-stale ones."""
+    row = _audit_row()
+    conn = _audit_conn(
+        [row],
+        {GOKU: "aaa", VEGETA: "bbb"},
+        {
+            GOKU: {"variant_name": "VS Battles Wiki interpretation", "default_variant": False},
+            VEGETA: {"default_variant": True},
+        },
+    )
+    out = await audit_cache(conn, rejudge=False)
+    assert out["stale"] == []
+    assert [r["row_id"] for r in out["orphaned"]] == [1]
 
 
 async def test_audit_live_row_in_neither_list():

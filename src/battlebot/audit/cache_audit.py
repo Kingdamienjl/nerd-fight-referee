@@ -127,9 +127,10 @@ async def fetch_live_forms(conn: Any, fighter_ids: list[str]) -> dict[str, str |
     rows = await conn.fetch(LIVE_FORMS_SQL, fighter_ids)
     forms: dict[str, str | None] = {}
     for r in rows:
-        variant = r.get("variant")
-        if not isinstance(variant, dict):
-            variant = {}
+        # asyncpg returns a jsonb column as a JSON *string*, not a
+        # dict -- _as_dict parses it (a dict passes through, anything
+        # else degrades to {} -> form "base").
+        variant = _as_dict(r.get("variant"))
         forms[r["character_id"]] = form_name_for_contender({"variant": variant})
     return forms
 
@@ -349,24 +350,31 @@ async def audit_cache(
                 }
             )
         findings = stale_check(row, live_hashes)
-        if findings:
-            # A stale row whose pair key can never be produced by a
-            # live request (form drift) is orphaned, not blocked: the
-            # serving path already stores fresh results under the new
-            # key, so this row can neither serve nor be re-cached in
-            # place. It is reported separately so "stale" keeps meaning
-            # "same key, changed hash -- re-cache will replace it".
-            entry = {
-                "row_id": row.get("id"),
-                "pair": f"{row.get('fighter_a')} vs {row.get('fighter_b')}",
-                "findings": findings,
-            }
-            orphan_findings = orphan_check(row, live_forms)
-            if orphan_findings:
-                entry["orphan"] = orphan_findings
-                orphaned.append(entry)
-            else:
-                stale.append(entry)
+        # Orphanhood is independent of hash staleness: a row whose pair
+        # key no live request produces (form drift) is orphaned even
+        # when its hashes are current (e.g. row 31: hashes match live,
+        # but the key is unreachable because the form moved). Such a row
+        # can neither serve nor be re-cached in place; the serving path
+        # already stores fresh results under the new key. "Stale" keeps
+        # meaning "same key, changed hash -- re-cache will replace it".
+        orphan_findings = orphan_check(row, live_forms)
+        if orphan_findings:
+            orphaned.append(
+                {
+                    "row_id": row.get("id"),
+                    "pair": f"{row.get('fighter_a')} vs {row.get('fighter_b')}",
+                    "findings": findings,
+                    "orphan": orphan_findings,
+                }
+            )
+        elif findings:
+            stale.append(
+                {
+                    "row_id": row.get("id"),
+                    "pair": f"{row.get('fighter_a')} vs {row.get('fighter_b')}",
+                    "findings": findings,
+                }
+            )
     rejudged: list[dict[str, Any]] = []
     disagreements: list[dict[str, Any]] = []
     rejudge_errors: list[dict[str, Any]] = []
