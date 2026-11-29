@@ -4,7 +4,7 @@ Usage (one-off container on LXC 106, network referee_default,
 --env-file /opt/referee/.env):
 
     python -m battlebot.audit.runner [--skip-rejudge]
-        [--sample-cap 25] [--top-n 20] [--out-dir data/audit_reports]
+        [--sample-cap 10] [--top-n 20] [--out-dir data/audit_reports]
 
 Writes data/audit_reports/<YYYY-MM-DD>.md and prints a one-paragraph
 summary to stdout. Read-only: no DB writes, no cache/profile
@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from battlebot.audit.cache_audit import audit_cache
+from battlebot.audit.cache_audit import REJUDGE_SAMPLE_CAP, audit_cache
 from battlebot.audit.profile_audit import audit_top_profiles
 from battlebot.common.db import connect_database
 
@@ -48,7 +48,7 @@ def _cap(items: list[str], limit: int = 5) -> str:
 async def run_audit(
     *,
     root: Path,
-    sample_cap: int = 25,
+    sample_cap: int = REJUDGE_SAMPLE_CAP,
     top_n: int = 20,
     rejudge: bool = True,
     caller: Any | None = None,
@@ -218,7 +218,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, default=None)
-    parser.add_argument("--sample-cap", type=int, default=25)
+    parser.add_argument("--sample-cap", type=int, default=REJUDGE_SAMPLE_CAP)
     parser.add_argument("--top-n", type=int, default=20)
     parser.add_argument("--skip-rejudge", action="store_true")
     parser.add_argument("--date", default=None)

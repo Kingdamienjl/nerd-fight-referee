@@ -10,6 +10,9 @@ import json
 import yaml
 
 from battlebot.audit.cache_audit import (
+    REJUDGE_MAX_TOKENS,
+    REJUDGE_MODEL,
+    REJUDGE_SAMPLE_CAP,
     audit_cache,
     build_rejudge_messages,
     check_cached_row,
@@ -208,6 +211,26 @@ async def test_rejudge_row_disagreement_flagged():
     assert len(out["disagreements"]) == 2
 
 
+def test_rejudge_default_model_is_gemini():
+    # Chris 2026-11-29: the audit re-judge runs on Gemini, not DeepSeek.
+    assert REJUDGE_MODEL == "referee-rewrite-gemini"
+    assert REJUDGE_MAX_TOKENS == 32768
+
+
+async def test_rejudge_row_passes_gemini_model_and_tokens():
+    seen: dict[str, object] = {}
+
+    async def _capture(messages, **kwargs):
+        seen.update(kwargs)
+        return json.dumps({"winner": "Goku", "difficulty": "Low Diff", "confidence": "high"})
+
+    out = await rejudge_row(_row(), caller=_capture)
+    assert out["error"] is None
+    assert seen.get("model") == "referee-rewrite-gemini"
+    assert seen.get("num_predict") == 32768
+    assert seen.get("format_json") is True
+
+
 async def test_rejudge_row_unparseable_is_error_not_disagreement():
     async def _bad(messages, **kwargs):
         return "not json at all"
@@ -360,6 +383,26 @@ async def test_audit_cache_flags_bad_and_stale_rows():
     assert [r["row_id"] for r in out["checker_failed"]] == [2]
     assert [r["row_id"] for r in out["stale"]] == [3]
     assert out["rejudge_sampled"] == 0
+
+
+async def test_rejudge_default_sample_cap_is_ten():
+    # Gemini free tier is 20 requests/day shared with fight rewrites;
+    # the weekly audit may spend at most half of it (10 calls), leaving
+    # 10 for rewrites. The default cap is the constant, not 25.
+    assert REJUDGE_SAMPLE_CAP == 10
+    rows = [_row(i, hit_count=i) for i in range(1, 61)]
+    conn = _FakeConn(
+        rows,
+        {
+            "mixed-crossover-icons-goku": "aaa",
+            "anime-dragon-ball-vegeta": "bbb",
+        },
+    )
+    out = await audit_cache(conn, caller=_fake_caller_agree)
+    assert out["rejudge_sampled"] == 10
+    assert [r["row_id"] for r in out["rejudged"]] == [
+        60, 59, 58, 57, 56, 55, 54, 53, 52, 51,
+    ]
 
 
 # --- audit_one_profile (fake conn, real YAML file) -------------------

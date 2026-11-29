@@ -11,8 +11,8 @@ Three checks per row, all read-only:
    serving path would miss the cache and re-judge; the row is dead
    weight, kept only as history. A prompt_version different from the
    current PROMPT_VERSION is the same class of drift.
-3. spot re-judge -- an independent DeepSeek verdict from the stored
-   draft's analyst breakdown, via the existing referee-rewrite-together
+3. spot re-judge -- an independent Gemini verdict from the stored
+   draft's analyst breakdown, via the existing referee-rewrite-gemini
    LiteLLM group, compared to the cached winner/difficulty. A
    disagreement means the draft verdict itself is suspect -- the cloud
    rewrite only rewords the local draft and never questions it.
@@ -34,13 +34,25 @@ from battlebot.fight.rewrite_prompt import PROMPT_VERSION
 
 LOGGER = logging.getLogger("battlebot.audit.cache_audit")
 
-REJUDGE_MODEL = "referee-rewrite-together"
+REJUDGE_MODEL = "referee-rewrite-gemini"
 REJUDGE_TEMPERATURE = 0.1
-REJUDGE_MAX_TOKENS = 32768  # DeepSeek reasoning eats small caps.
+REJUDGE_MAX_TOKENS = 32768  # Gemini thinking eats small caps: at 16384
+# every token goes to reasoning and the call returns nothing.
 REJUDGE_TIMEOUT = 300.0
-# DeepSeek-V4.1-Flash via Together: $0.30 / $1.20 per 1M in/out.
+# Gemini free tier: 20 requests/day per project, resets midnight
+# Pacific (03:00 EST). The weekly audit runs at 03:00 EST, first
+# consumer after the reset, so the sample cap below is the audit's
+# whole daily Gemini budget -- it must leave room for rewrites.
+# Worst case per run: 10 audit calls, 10 left for rewrites (a fresh
+# fight costs at most 3 rewrite calls; beyond that rewrites overflow
+# to DeepSeek, the existing rewrite.py fallback -- fights never fail
+# for quota reasons).
+REJUDGE_SAMPLE_CAP = 10
+# List prices for the cost estimate (gemini-3.8-flash class):
+# $0.30 / $2.50 per 1M in/out. Actual cost is $0 on the free tier
+# while the run stays under the 20/day cap.
 REJUDGE_PRICE_IN_PER_M = 0.30
-REJUDGE_PRICE_OUT_PER_M = 1.20
+REJUDGE_PRICE_OUT_PER_M = 2.50
 # Output tokens are not returned by call_ollama; estimate the short
 # JSON verdict + reasoning at 4,000 tokens per call and label it so.
 REJUDGE_EST_OUTPUT_TOKENS = 4000
@@ -268,7 +280,7 @@ async def rejudge_row(
     display_a: str | None = None,
     display_b: str | None = None,
 ) -> dict[str, Any]:
-    """Independent DeepSeek verdict for one cached row.
+    """Independent Gemini verdict for one cached row.
 
     Returns {"row_id", "pair", "rejudged", "disagreements", "error",
     "model", "prompt_tokens_est"}. A call/parse failure is an error,
@@ -322,7 +334,7 @@ async def rejudge_row(
 async def audit_cache(
     conn: Any,
     *,
-    sample_cap: int = 25,
+    sample_cap: int = REJUDGE_SAMPLE_CAP,
     rejudge: bool = True,
     caller: Any | None = None,
 ) -> dict[str, Any]:
