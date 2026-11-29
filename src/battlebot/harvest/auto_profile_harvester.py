@@ -527,7 +527,15 @@ class ProfileHarvester:
                 scoped_fields = scope_extracted_fields(wiki_source.get("fields") or {}, key)
                 if not scoped_fields:
                     continue
-                scoped_row = replace(row, name=f"{row.name} ({key})", aliases=[])
+                scoped_name = f"{row.name} ({key})"
+                if len(scoped_name.encode("utf-8")) > MAX_PROFILE_NAME_BYTES:
+                    # The form key is a pasted skill description, not a
+                    # form name (the Vandalieu/Kamen Rider poison class).
+                    # Skip the variant visibly instead of writing a
+                    # profile whose name blows up the import index.
+                    errors.append(f"skipped_oversized_form_key:{key[:80]}")
+                    continue
+                scoped_row = replace(row, name=scoped_name, aliases=[])
                 scoped_source = {**wiki_source, "fields": scoped_fields}
                 scoped = build_profile(row=scoped_row, anilist_identity=anilist_identity, igdb_identity=igdb_identity, wiki_source=scoped_source, errors=errors)
                 scoped["variant"].update(source_key=key, evidence_scoped=True)
@@ -719,6 +727,22 @@ class ProfileHarvester:
         return record
 
 
+def _looks_like_extraction_stub(raw: str) -> bool:
+    """True when a non-empty P&A field is a tabber stub, not abilities.
+
+    Spawn's whole field was the 18-char tab header 'Pre-Metamorphosis='.
+    Any surviving template/tabber markup in the field, or a field that
+    is nothing but a bare tab name, means the extractor could not unwrap
+    the section -- the profile must say so, not land a stub ability.
+    """
+    if not raw or not raw.strip():
+        return False
+    s = raw.strip()
+    if re.search(r"\{\{|\}\}|#tag:|\btabber\b|\b(?:Border|Scroll|Visible|Padding|Content)\s*=|\|-\|", s, re.IGNORECASE):
+        return True
+    return bool(re.match(r"^[A-Za-z][A-Za-z0-9 /&\-'\u2019]*\s*=\s*$", s))
+
+
 def build_profile(
     *,
     row: RosterRow,
@@ -785,8 +809,22 @@ def build_profile(
             ineligible_reasons.append(f"missing_{field_name}")
     if not abilities:
         ineligible_reasons.append("missing_powers_and_abilities")
+        # Injection guard: a non-empty P&A field that yields no clean
+        # abilities is a tabber stub the extractor could not unwrap
+        # (Spawn's 18-char tab header), not a page with no powers.
+        # Record which, so the failure is visible in review state.
+        if _looks_like_extraction_stub(extracted.get("powers_and_abilities") or ""):
+            ineligible_reasons.append("abilities_extraction_stub")
     if confidence < 0.55:
         ineligible_reasons.append("confidence_below_0_55")
+    # Import-poison guard: the DB btree index caps canonical_name at
+    # 2704 bytes (TOAST-compressed). A name past that -- a whole skill
+    # description pasted into a form key (Kamen Rider Nov 22,
+    # Vandalieu Nov 27) -- rolls back the entire import transaction.
+    # Reject oversized names at build time, visibly, instead of
+    # writing a profile the import can never land.
+    if len(row.name.encode("utf-8")) > MAX_PROFILE_NAME_BYTES:
+        ineligible_reasons.append("name_too_long_for_index")
 
     battle_eligible = not ineligible_reasons
     now = now_iso()
@@ -1228,6 +1266,10 @@ def _expand_tabber_mwparse(code) -> str:
         # Strip tab name headers
         lines = []
         for line in tab_content.split("\n"):
+            # A tab separator (|-|) or its {{!}} residue (-) may cling
+            # to the front of a tab-name line; strip it before matching.
+            line = _re.sub(r"^\s*\|-\|\s*", "", line)
+            line = _re.sub(r"^\s*-\s*(?=[A-Za-z][A-Za-z0-9 /&\-]*\s*=)", "", line)
             header_match = _re.match(r"^\s*[A-Za-z][A-Za-z0-9 /&\-]*\s*=\s*$", line)
             if header_match:
                 continue
@@ -1261,7 +1303,13 @@ def _expand_tabber_mwparse(code) -> str:
     )
     # Re-parse to catch nested {{#tag:tabber}} that were inside <tabber> tags
     code = mwparserfromhell.parse(text)
-    for tmpl in code.filter_templates():
+    # Expand innermost first: replacing an outer tabber orphans the inner
+    # templates still in the iteration list, and mwparserfromhell raises
+    # ValueError replacing a node no longer in the tree (the nested-tabber
+    # crash that silently dropped Border-wrapped P&A sections -- the
+    # unpacker then fell back to regex and the label went with it).
+    # Reverse document order is innermost-first for nesting.
+    for tmpl in reversed([t for t in code.filter_templates() if str(t.name).strip().lower() == "#tag:tabber"]):
         tname = str(tmpl.name).strip()
         if tname.lower() == "#tag:tabber":
             # Collect all tab contents
@@ -1289,12 +1337,18 @@ def _expand_tabber_mwparse(code) -> str:
                 # Remove tab-name headers like "Shown Resistances=" (own line or inline)
                 lines = []
                 for line in tab_content.split("\n"):
+                    # A tab separator (|-|) or its {{!}} residue (-) may
+                    # cling to the front of a tab-name line.
+                    line = _re.sub(r"^\s*\|-\|\s*", "", line)
+                    line = _re.sub(r"^\s*-\s*(?=[A-Za-z][A-Za-z0-9 /&\-]*\s*=)", "", line)
                     # Strip "TabName=" prefix if line looks like a tab header (own line)
                     header_match = _re.match(r"^\s*[A-Za-z][A-Za-z0-9 /&\-]*\s*=\s*$", line)
                     if header_match:
                         continue
-                    # Strip inline "TabName=" prefix (e.g. "Shown Resistances= *Fire...")
-                    inline_match = _re.match(r"^\s*[A-Za-z][A-Za-z0-9 /&\-]*\s*=\s*(\*.*)$", line)
+                    # Strip inline "TabName=" prefix (e.g. "Shown Resistances= *Fire...",
+                    # or "Powers and Abilities= <div...>" where the bullets
+                    # follow on later lines).
+                    inline_match = _re.match(r"^\s*[A-Za-z][A-Za-z0-9 /&\-]*\s*=\s*((?:\*|<).+)$", line)
                     if inline_match:
                         line = inline_match.group(1)
                     lines.append(line)
@@ -1302,7 +1356,10 @@ def _expand_tabber_mwparse(code) -> str:
                 tab_texts.append(tab_content)
             # Replace the entire tabber with concatenated tab contents
             replacement = "\n".join(tab_texts)
-            code.replace(tmpl, replacement)
+            try:
+                code.replace(tmpl, replacement)
+            except ValueError:
+                pass  # already replaced as part of an outer tabber
     return str(code)
 
 
@@ -1329,6 +1386,155 @@ def _preserve_tier_rating_templates(text: str) -> str:
     return _TIER_RATING_TEMPLATE_RE.sub(r"\1", text or "")
 
 
+def _template_content_param(tmpl) -> str | None:
+    """Return the value of a template's Content= parameter, if it has one.
+
+    Layout wrappers ({{Border|...|Content=<text>}}) hold the article text
+    in Content; the removal loop must substitute it, not delete it.
+    """
+    for param in tmpl.params:
+        pname = _safe_param_name(param)
+        if pname is None:
+            continue
+        if pname == "content":
+            return str(param.value)
+    return None
+
+
+def _safe_param_name(param) -> str | None:
+    """A template parameter's lowercased name, or None if unusable."""
+    try:
+        return str(param.name).strip().lower()
+    except Exception:  # noqa: BLE001 -- a param without a usable name is not Content
+        return None
+
+
+_TABBER_RESIDUE_TAB_SEP_RE = re.compile(r"^\s*\|-\|\s*(.*)$")
+_TABBER_RESIDUE_TAB_NAME_RE = re.compile(
+    r"^\s*(?:-\s*)?[A-Za-z][A-Za-z0-9 /&\-\u25be()\.,']*\s*=(?!=)\s*(.*)$")
+_TABBER_RESIDUE_WRAPPER_RE = re.compile(
+    r"^\s*[A-Za-z][A-Za-z0-9 /&\-]*\|\|\|Content=\s*(.*)$")
+_TABBER_RESIDUE_TAG_ONLY_RE = re.compile(r"^\s*(?:<[^>]+>)+\s*$")
+
+
+def _strip_tabber_residue(text: str) -> str:
+    """Drop tabber/tab-name residue lines left after template expansion.
+
+    Observed forms: a stray <tabber> tag; a tab separator line
+    ('|-|Pre-Metamorphosis='); a bare tab name ('-Powers and
+    Abilities= '); a wrapper prefix ('Border|||Content=') ahead of
+    real content. A line is dropped only when nothing but residue
+    remains on it; a bullet after a separator ('|-| *Fire...') keeps
+    the bullet.
+    """
+    out = []
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if stripped in ("<tabber>", "</tabber>"):
+            continue
+        m = _TABBER_RESIDUE_TAB_SEP_RE.match(line)
+        if m:
+            rest = m.group(1)
+            if rest.startswith("*"):
+                out.append(rest)
+            continue
+        m = _TABBER_RESIDUE_TAB_NAME_RE.match(line)
+        if m:
+            rest = m.group(1)
+            if rest.startswith(("*", "<")):
+                out.append(rest)
+            continue
+        m = _TABBER_RESIDUE_WRAPPER_RE.match(line)
+        if m:
+            rest = m.group(1)
+            if rest:
+                out.append(rest)
+            continue
+        if _TABBER_RESIDUE_TAG_ONLY_RE.match(line):
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
+def _top_level_content_param(inner: str) -> str | None:
+    """Return the value of a top-level |Content= parameter in a template
+    body (the text between {{ and its matching }}), or None. Only
+    |Content= at brace-depth 0 counts; nested templates' params do not.
+    The last such parameter wins (Content is conventionally last)."""
+    depth = 0
+    k = 0
+    found = None
+    while k < len(inner):
+        if inner[k:k + 2] == "{{":
+            depth += 1
+            k += 2
+        elif inner[k:k + 2] == "}}":
+            depth -= 1
+            k += 2
+        elif depth == 0 and inner[k] == "|" and inner[k + 1:k + 9].lower() == "content=":
+            found = k + 9
+            k += 9
+        else:
+            k += 1
+    if found is None:
+        return None
+    return inner[found:]
+
+
+def _unwrap_leftover_content_templates(text: str) -> str:
+    """Replace any {{Name|...|Content=<value>}} wrapper the mwparse pass
+    could not parse with its Content value.
+
+    A template whose Content holds unbalanced braces (Dante's P&A
+    Border) is invisible to mwparserfromhell's filter_templates(), so
+    the removal loop never sees it and the raw wrapper survives into
+    the field text -- where the split guard then yields 0 items. This
+    brace-counting scan finds those leftovers and substitutes their
+    Content. Templates without a Content parameter are left alone.
+    Bounded passes: a Content value can itself hold a wrapper.
+    """
+    for _ in range(3):
+        out = []
+        i = 0
+        changed = False
+        while i < len(text):
+            start = text.find("{{", i)
+            if start == -1:
+                out.append(text[i:])
+                break
+            out.append(text[i:start])
+            depth = 0
+            j = start
+            end = -1
+            while j < len(text) - 1:
+                if text[j:j + 2] == "{{":
+                    depth += 1
+                    j += 2
+                elif text[j:j + 2] == "}}":
+                    depth -= 1
+                    j += 2
+                    if depth == 0:
+                        end = j
+                        break
+                else:
+                    j += 1
+            if end == -1:
+                out.append(text[start:])
+                break
+            content = _top_level_content_param(text[start + 2:end - 2])
+            if content is None:
+                out.append(text[start:end])
+                i = end
+            else:
+                out.append(content)
+                changed = True
+                i = end
+        text = "".join(out)
+        if not changed:
+            break
+    return text
+
+
 def unpack_mediawiki_templates(text: str) -> str:
     if not text:
         return ""
@@ -1347,22 +1553,38 @@ def unpack_mediawiki_templates(text: str) -> str:
                     except ValueError:
                         pass
             # Remove all remaining templates -- except tier-rating
-            # templates, whose name IS the value (see above).
-            for tmpl in list(code.filter_templates()):
-                try:
-                    name = str(tmpl.name).strip()
-                    if _TIER_RATING_NAME_RE.match(name):
-                        code.replace(tmpl, name)
-                    else:
-                        code.replace(tmpl, "")
-                except ValueError:
-                    pass
+            # templates, whose name IS the value (see above), and
+            # layout wrappers ({{Border|...|Content=<text>}}) whose
+            # Content parameter HOLDS the article text: deleting the
+            # template deletes the content (the Spawn/Vegeta/Kratos
+            # stub mechanism). Replace those with their Content value.
+            # Bounded re-pass: a Content value can itself contain a
+            # template (a nested Border), which only becomes visible
+            # to filter_templates() once the outer one is replaced.
+            for _ in range(3):
+                templates = list(code.filter_templates())
+                if not templates:
+                    break
+                progressed = False
+                for tmpl in templates:
+                    try:
+                        name = str(tmpl.name).strip()
+                        if _TIER_RATING_NAME_RE.match(name):
+                            code.replace(tmpl, name)
+                        else:
+                            content = _template_content_param(tmpl)
+                            code.replace(tmpl, content if content is not None else "")
+                        progressed = True
+                    except ValueError:
+                        pass
+                if not progressed:
+                    break
             text = str(code)
         except Exception:  # noqa: S110 -- fall through to regex approach on parse failure
             # Fall through to regex approach on parse failure
             pass
         else:
-            return text
+            return _strip_tabber_residue(_unwrap_leftover_content_templates(text))
     # Fallback: original regex-based approach
     text = re.sub(r"\{\{#tag:tabber\s*\|", "", text, flags=re.IGNORECASE)
     content_match = re.search(r"\|\s*Content\s*=\s*(.+?)(?:\}\}\$|\}\}\s*\n)", text, flags=re.DOTALL | re.IGNORECASE)
@@ -1376,7 +1598,7 @@ def unpack_mediawiki_templates(text: str) -> str:
         if text == prev:
             break
     text = text.replace("{{", "").replace("}}", "")
-    return text
+    return _strip_tabber_residue(_unwrap_leftover_content_templates(text))
 
 def strip_markup(content: str) -> str:
     text = re.sub(r"<ref[^>]*>.*?</ref>", "", content, flags=re.DOTALL | re.IGNORECASE)
@@ -1513,6 +1735,53 @@ def first_useful_section_text(value: str) -> str:
     return text
 
 
+def _ability_name_from_piece(piece: str) -> str | None:
+    """Derive a clean ability name from a list piece, or None to drop it.
+
+    A piece is dropped when it is not an ability at all: tabber/template
+    residue, a bare tab name (ends in '='), a mid-fragment tail (starts
+    lowercase, or with '(' -- an orphaned parenthetical), or a header
+    that runs past the 120-char truncation point. The name is the text
+    up to the first ' (', ' - ', or ': ' -- the header before the prose.
+    A gallery image filename is never a name. A long prose piece is
+    named by its first sentence instead of being dropped.
+    """
+    s = piece.strip()
+    if not s:
+        return None
+    if any(token in s for token in ("{{", "}}", "#tag:", "tabber", "Border|Scroll", "Border|Visible", "Border|Padding", "Border|Content=", "|-|")):
+        return None
+    if s.endswith("="):
+        return None
+    if s[0].islower() or s.startswith("("):
+        return None
+    header = re.split(r"\s\(|\s-\s|:\s|;\s", s, maxsplit=1)[0]
+    header = header.strip().strip("\"'*[]").rstrip(":").strip()
+    if not header or header.endswith((",", ";")):
+        return None
+    if re.search(r"\.(?:png|jpe?g|gif|webp|svg|bmp|tiff?)$", header, re.IGNORECASE):
+        # A gallery image filename is not an ability or a piece of
+        # equipment (Dante's equipment field surfaced 'DMC5Rebellion.png').
+        return None
+    if len(header) > 120:
+        # A long prose piece (a whole paragraph): name it by its first
+        # sentence instead of dropping it -- but only if that sentence
+        # is itself a clean short header. A single long sentence has no
+        # sentence boundary, so fall back to its first comma-clause.
+        # A fused tail has no clean first sentence or clause and still
+        # drops.
+        first = re.split(r"\.\s+", s, maxsplit=1)[0].strip()
+        first = first.strip("\"'*[]").rstrip(":").strip()
+        if first and len(first) <= 120 and not first[0].islower():
+            return first
+        first = s.split(",", 1)[0].strip()
+        first = first.strip("\"'*[]").rstrip(":").strip()
+        if first and len(first) <= 120 and not first[0].islower():
+            return first
+        return None
+    return header
+
+
 def list_items_from_text(
     kind: str,
     text: str | None,
@@ -1525,28 +1794,35 @@ def list_items_from_text(
     if not text:
         return []
     pieces = split_listish(unpack_mediawiki_templates(text))
-    return [
-        {
-            "id": slugify(f"{kind}-{piece}")[:80],
-            "name": piece[:120],
-            "description": piece,
-            "source_ids": source_ids,
-            "source_claim_ids": [],
-            "confidence": 0.85 if source_ids else 0.5,
-            # Page-wide metadata is not evidence for this individual claim.
-            "tags": tags_for_text(piece, []),
-            "targets": [],
-            "activation_requirements": [],
-            "counters": [],
-            "resource_dependencies": dependencies_for_text(piece, []),
-            "scope_limitations": scope_limitations_for_text(piece, []),
-            "enrichment": {
-                "method": "deterministic_keyword_rules",
-                "metadata_only": True,
-            },
-        }
-        for piece in pieces[:40]
-    ]
+    items = []
+    for piece in pieces[:40]:
+        name = _ability_name_from_piece(piece)
+        if name is None:
+            # No clean header: a mid-fragment tail, a tabber stub, or
+            # fused prose. Do not mint an ability from it.
+            continue
+        items.append(
+            {
+                "id": slugify(f"{kind}-{piece}")[:80],
+                "name": name,
+                "description": piece,
+                "source_ids": source_ids,
+                "source_claim_ids": [],
+                "confidence": 0.85 if source_ids else 0.5,
+                # Page-wide metadata is not evidence for this individual claim.
+                "tags": tags_for_text(piece, []),
+                "targets": [],
+                "activation_requirements": [],
+                "counters": [],
+                "resource_dependencies": dependencies_for_text(piece, []),
+                "scope_limitations": scope_limitations_for_text(piece, []),
+                "enrichment": {
+                    "method": "deterministic_keyword_rules",
+                    "metadata_only": True,
+                },
+            }
+        )
+    return items
 
 
 def _is_thousands_comma(text: str, index: int) -> bool:
@@ -1567,7 +1843,107 @@ def _is_thousands_comma(text: str, index: int) -> bool:
     return not (index + 4 < len(text) and text[index + 4].isdigit())
 
 
+_BULLET_MARKER_RE = re.compile(r"(?:^|(?<=[\s]))(\*+)(?=\s*(?:[A-Z\['\"\(0-9]|$))")
+
+
+def _has_bullet_markers(text: str) -> bool:
+    """True when the text contains real bullet markers ('*', '**', ...).
+
+    A '*' only counts when it starts a line (or follows whitespace) and
+    the next non-space character is a capital, a bracket/quote, a digit,
+    or end of text -- prose asterisks (emphasis, multiplication) do not
+    count.
+    """
+    return bool(_BULLET_MARKER_RE.search(text))
+
+
+def _split_bullets(text: str) -> list[str]:
+    """Split a bullet list into one piece per top-level bullet.
+
+    A '*' item is one ability; its '**'/'***' sub-bullets fold into it
+    -- unless the '*' item is a bare group header (a name ending in ':',
+    e.g. 'Spartan Dory:'), in which case the sub-bullets ARE the
+    abilities and each stands alone. Commas and semicolons inside a
+    bullet's prose never split (the Kratos mash: a comma inside one
+    ability's parenthetical fused it to the next ability's header).
+    """
+    markers = list(_BULLET_MARKER_RE.finditer(text))
+    if not markers:
+        return [normalize_text(text)] if re.search(r"\w", text) else []
+    segments = []
+    first = markers[0]
+    preamble = text[: first.start()].strip()
+    if preamble:
+        segments.append((0, preamble))
+    for idx, m in enumerate(markers):
+        level = len(m.group(1))
+        content_start = m.end()
+        content_end = markers[idx + 1].start() if idx + 1 < len(markers) else len(text)
+        segments.append((level, text[content_start:content_end]))
+    pieces: list[str] = []
+    current = None  # [is_group_header, parts, origin_level]
+
+    def flush() -> None:
+        nonlocal current
+        if current is None:
+            return
+        is_header, parts, _origin = current
+        current = None
+        if is_header:
+            return  # a group header is not an ability
+        joined = "; ".join(p for p in parts if p.strip())
+        if re.search(r"\w", joined):
+            pieces.append(normalize_text(joined))
+
+    for level, content in segments:
+        content = content.strip()
+        if not content:
+            continue
+        if level == 0:
+            # Preamble before the first bullet: its own piece; the
+            # name guard in list_items decides whether it stands.
+            flush()
+            if re.search(r"\w", content):
+                pieces.append(normalize_text(content))
+            continue
+        if level == 1:
+            flush()
+            own = re.sub(r"['\"*\[\]]", "", content).strip()
+            is_header = bool(re.match(r"^[A-Za-z][A-Za-z0-9 /&\-'\u2019]*:\s*$", own))
+            current = [is_header, [] if is_header else [content], 1]
+        elif current is not None and current[0]:
+            # Sub-bullet under a group header: stands alone.
+            flush()  # drops the header
+            current = [False, [content], level]
+        elif current is not None and current[2] == 1 and level == 2:
+            # Sub-bullet under a real top-level item: folds into it.
+            current[1].append(content)
+        elif current is not None and current[2] >= 2 and level == current[2]:
+            # Next sibling under a group header: the previous one is done.
+            flush()
+            current = [False, [content], level]
+        elif current is None:
+            current = [False, [content], level]
+        else:
+            # Deeper nesting under whatever is open: fold it in.
+            current[1].append(content)
+    flush()
+    return [p for p in pieces if re.search(r"\w", p)]
+
+
 def split_listish(text: str | None) -> list[str]:
+    """Split a prose value into a list of entries.
+
+    Bullet lists split on real bullet markers ('*', '**', ...) -- never
+    on commas or semicolons inside a bullet's prose (the Kratos mash:
+    a comma inside one ability's parenthetical fused it to the next
+    ability's header). Plain prose falls back to the delimiter scan
+    ('|', ';', ',', newlines) at paren-depth 0. Comma-fragments of
+    prose are the frag screens' job (auto_repair drops the shards, the
+    name guard drops lowercase continuations) -- the splitter does not
+    try to keep prose whole. Returns ``[]`` if the text still looks
+    like a MediaWiki template/tabber blob.
+    """
     if not text:
         return []
     # A partially parsed tabber has lost its form/era boundaries. Do not promote
@@ -1580,6 +1956,8 @@ def split_listish(text: str | None) -> list[str]:
     if defensive:
         prefix, suffix = text[:defensive.start()], text[defensive.start():]
         return split_listish(prefix.rstrip(" ,;|\n")) + [normalize_text(suffix)]
+    if _has_bullet_markers(text):
+        return _split_bullets(text)
     parts, start, depth = [], 0, 0
     for index, char in enumerate(text):
         if char == '(':
@@ -1588,7 +1966,7 @@ def split_listish(text: str | None) -> list[str]:
             if depth == 0:
                 return []
             depth -= 1
-        elif depth == 0 and char in '|;,\n\u2022*':
+        elif depth == 0 and char in '|;,\n\u2022':
             if char == ',' and _is_thousands_comma(text, index):
                 continue
             parts.append(text[start:index])
@@ -1745,6 +2123,10 @@ def title_from_wiki_url(url: str | None) -> str | None:
 # deterministically with a hash suffix: the same input always maps to the
 # same filename, and two different long names never collide into one file.
 MAX_PROFILE_FILENAME_BYTES = 250
+# DB btree cap on the indexed name is 2704 bytes (TOAST-compressed size);
+# 1000 bytes is far above any legitimate character/form name and far
+# below the poison class (both poisons were ~5000 bytes).
+MAX_PROFILE_NAME_BYTES = 1000
 
 
 def safe_profile_filename(name: str) -> str:
