@@ -94,6 +94,12 @@ def compact_profile(
         "profile_hash": profile["profile_hash"],
         "profile_type": profile["profile_type"],
         "variant": profile_json.get("variant") or {},
+        # Reviewed scope key (top-level version_scope.scoped_key, written by
+        # repair_rule:version_scope_default_v1). The difficulty engine reads
+        # only the power-scale segment for this form; without it the packet
+        # carries variant + forms and the helper falls back to the first
+        # key form, then to the whole blob.
+        "version_scope": profile_json.get("version_scope") or {},
         "interaction_tags": profile_json.get("interaction_tags") or [],
         "resource_dependencies": profile_json.get("resource_dependencies") or [],
         "power_source": profile_json.get("power_source"),

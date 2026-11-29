@@ -19,6 +19,12 @@ from battlebot.fight.decision_formatter import (
     sanitize_fight_card_item,
     truncate_at_sentence_boundary,
 )
+from battlebot.fight.difficulty_scale import (
+    DIFFICULTY_SCALE_TEXT,
+    form_labels_for_contender,
+    scope_key_for_contender,
+    select_scoped_segment,
+)
 from battlebot.fight.personality import (
     DIFFICULTIES,
     generate_fallback_phases,
@@ -210,7 +216,6 @@ def build_verdict_prompt(
     metrics = compute_deterministic_powerscaling_metrics(packet)
     name_a = (packet.get("contender_a") or {}).get("canonical_name") or "Contender A"
     name_b = (packet.get("contender_b") or {}).get("canonical_name") or "Contender B"
-    det_diff = deterministic_difficulty(smoke_baseline)
 
     sections = [
         "=== VERSUS-BATTLE ARBITRATION ===",
@@ -221,7 +226,6 @@ def build_verdict_prompt(
         "if the evidence supports it):"),
         f"Engine winner: {smoke_baseline.get('winner')}",
         f"Engine confidence: {smoke_baseline.get('confidence')}",
-        f"Engine difficulty: {det_diff}",
         f"Speed assessment: {metrics['blitz_note']}",
         (
             "Contender A physical viability: "
@@ -231,6 +235,10 @@ def build_verdict_prompt(
             "Contender B physical viability: "
             f"{'Effective kinetic strikes' if metrics['physical_damage_effective_b'] else 'Ineffective kinetic strikes; must rely on durability-negation hax'}"
         ),
+        "",
+        ("Difficulty scale — set \"difficulty\" in your verdict from the fight itself (analyst breakdown + evidence). "
+        "No engine difficulty is shown: the engine's label is known to read too hard, so it would only anchor you."),
+        DIFFICULTY_SCALE_TEXT,
     ]
     if analyst_breakdown and analyst_breakdown.strip():
         sections += [
@@ -248,7 +256,8 @@ def build_verdict_prompt(
         ("Task: reason step by step through each rubric axis (feat_quality, stat_differential, "
         "hax_counterplay, win_condition_count, speed_advantage), then output your verdict as JSON "
         "matching the provided schema. "
-        f'Set "winner" to "a" if {name_a} wins, "b" if {name_b} wins.'),
+        f'Set "winner" to "a" if {name_a} wins, "b" if {name_b} wins. '
+        "Set \"difficulty\" from the difficulty scale above, judging how hard the winner had to work."),
     ]
     return [
         {"role": "system", "content": JUDGE_SYSTEM_PROMPT},
@@ -583,29 +592,47 @@ def extract_tier_rank(text: str, ranking_dict: dict[str, int]) -> int:
     return best_rank
 
 
+def _scoped_axis_rank(
+    contender: dict[str, Any], axis: str, ranking_dict: dict[str, int]
+) -> tuple[int, str]:
+    """(rank, scoped segment) for one power-scale axis of one contender.
+
+    Ranks only the segment for the form actually being fought
+    (``difficulty_scale.select_scoped_segment``), not the whole
+    multi-form blob. A scoped segment that ranks 0 while the whole text
+    ranks above 0 is a failed split, so the whole-blob rank — and the
+    whole text — are kept.
+    """
+    ps = contender.get("power_scale") or {}
+    text = str(ps.get(axis) or "")
+    segment = select_scoped_segment(
+        text,
+        scope_key=scope_key_for_contender(contender),
+        labels=form_labels_for_contender(contender),
+        stat_phrases=tuple(ranking_dict),
+    )
+    rank = extract_tier_rank(segment, ranking_dict)
+    if rank == 0:
+        rank = extract_tier_rank(text, ranking_dict)
+        segment = text
+    return rank, segment
+
+
 def compute_deterministic_powerscaling_metrics(packet: dict[str, Any]) -> dict[str, Any]:
+    # Ranks — and the speed texts shown in the blitz note — are scoped to
+    # the form actually being fought (option A). A text with one segment
+    # reads exactly as before.
     contender_a = packet.get("contender_a") or {}
     contender_b = packet.get("contender_b") or {}
     name_a = contender_a.get("canonical_name") or "Contender A"
     name_b = contender_b.get("canonical_name") or "Contender B"
 
-    ps_a = contender_a.get("power_scale") or {}
-    ps_b = contender_b.get("power_scale") or {}
-
-    speed_a_text = str(ps_a.get("speed") or "")
-    speed_b_text = str(ps_b.get("speed") or "")
-    speed_rank_a = extract_tier_rank(speed_a_text, SPEED_TIER_RANKINGS)
-    speed_rank_b = extract_tier_rank(speed_b_text, SPEED_TIER_RANKINGS)
-
-    ap_a_text = str(ps_a.get("attack_potency") or "")
-    ap_b_text = str(ps_b.get("attack_potency") or "")
-    dur_a_text = str(ps_a.get("durability") or "")
-    dur_b_text = str(ps_b.get("durability") or "")
-
-    ap_rank_a = extract_tier_rank(ap_a_text, AP_TIER_RANKINGS)
-    ap_rank_b = extract_tier_rank(ap_b_text, AP_TIER_RANKINGS)
-    dur_rank_a = extract_tier_rank(dur_a_text, AP_TIER_RANKINGS)
-    dur_rank_b = extract_tier_rank(dur_b_text, AP_TIER_RANKINGS)
+    speed_rank_a, speed_a_text = _scoped_axis_rank(contender_a, "speed", SPEED_TIER_RANKINGS)
+    speed_rank_b, speed_b_text = _scoped_axis_rank(contender_b, "speed", SPEED_TIER_RANKINGS)
+    ap_rank_a, _ = _scoped_axis_rank(contender_a, "attack_potency", AP_TIER_RANKINGS)
+    ap_rank_b, _ = _scoped_axis_rank(contender_b, "attack_potency", AP_TIER_RANKINGS)
+    dur_rank_a, _ = _scoped_axis_rank(contender_a, "durability", AP_TIER_RANKINGS)
+    dur_rank_b, _ = _scoped_axis_rank(contender_b, "durability", AP_TIER_RANKINGS)
 
     speed_delta = speed_rank_a - speed_rank_b
     blitz_note = "Speed tiers are comparable."
@@ -678,10 +705,24 @@ def build_referee_stage2_prompt(
     smoke_baseline: dict[str, Any],
     analyst_breakdown: str,
     decided_winner: str | None = None,
+    decided_difficulty: str | None = None,
 ) -> list[dict[str, str]]:
     name_a = (packet.get("contender_a") or {}).get("canonical_name") or "Contender A"
     name_b = (packet.get("contender_b") or {}).get("canonical_name") or "Contender B"
     det_diff = deterministic_difficulty(smoke_baseline)
+    # The schema judge's difficulty pins the narration; the deterministic
+    # label is only the fallback when no schema verdict exists.
+    pin_diff = decided_difficulty or det_diff
+    if decided_difficulty:
+        difficulty_line = (
+            f"- ENFORCE MATCHUP DIFFICULTY: The arbitrator's schema-constrained verdict set this match difficulty as '{pin_diff}'. "
+            f"You MUST output exactly 'Difficulty: {pin_diff}'. Do not describe a blowout or speed-blitz as High Diff!"
+        )
+    else:
+        difficulty_line = (
+            f"- ENFORCE MATCHUP DIFFICULTY: The deterministic powerscaling engine calculated this match difficulty as '{pin_diff}'. "
+            f"You MUST output exactly 'Difficulty: {pin_diff}'. Do not describe a blowout or speed-blitz as High Diff!"
+        )
     user_lines = [
         "=== STAGE 1 TACTICAL ANALYST BREAKDOWN ===",
         analyst_breakdown.strip(),
@@ -722,7 +763,7 @@ def build_referee_stage2_prompt(
         "- ACTIVE FORM ENFORCEMENT: Contenders remain strictly in their selected active version. Do not introduce unselected forms (e.g. Super Saiyan, Ultra Instinct).",
         "- CONSUMABLE ITEMS: Consumable tools (like Senzu Beans) must be narrated as being consumed; never describe them as innate body recovery.",
         "- ENERGY DISTINCTION: Energy systems remain separate without automatic absorption or nullification.",
-        f"- ENFORCE MATCHUP DIFFICULTY: The deterministic powerscaling engine calculated this match difficulty as '{det_diff}'. You MUST output exactly 'Difficulty: {det_diff}'. Do not describe a blowout or speed-blitz as High Diff!",
+        difficulty_line,
         "- SPEEDSTER RULE: If a speedster moves fast, narrate rapid perception and kinetic phasing—NEVER describe them turning optically invisible.",
         "- BRAWLER RULE: Brute-force fighters NEVER gain multilocation/omnipresence or learn to absorb foreign exotic energies.",
         "- Append [n] only to claims supported by the matching source_refs/stat_source_refs in the packet.",
@@ -733,7 +774,7 @@ def build_referee_stage2_prompt(
         "phase_1: one analytical paragraph on the opening neutral engagement",
         "phase_2: one analytical paragraph on tool and ability deployment",
         "phase_3: one analytical paragraph on the decisive finishing blow",
-        "difficulty: exactly '" + det_diff + "'",
+        "difficulty: exactly '" + pin_diff + "'",
         "confidence: one of 'high' | 'medium' | 'low'",
         'Example shape: {"predicted_winner": "<name>", "quick_verdict": "<text>", "phase_1": "<text>", "phase_2": "<text>", "phase_3": "<text>", "difficulty": "<diff>", "confidence": "<high|medium|low>"}',
         "Total narrative content (quick_verdict + all phases) should be 350-500 words.",
@@ -1253,11 +1294,16 @@ def llm_explained_decision(
     referee = referee_verdict(smoke, raw, concise_explanation, packet=packet, schema_verdict=schema_verdict)
     
     det_diff = deterministic_difficulty(smoke)
+    # Wild disagreement resolves toward the schema judge's difficulty, not
+    # the deterministic label: the judge read the fight, the engine only
+    # read peak-form numbers. Without a schema verdict the deterministic
+    # label is still the pin (fallback).
+    pin_diff = schema_verdict.difficulty if schema_verdict is not None else det_diff
     raw_llm_diff = next((d for d in DIFFICULTIES if re.search(r"(?im)^\s*Difficulty:\s*" + re.escape(d) + r"[.\s]*$", raw)), None)
-    if det_diff in ("Neg/No Diff", "Low Diff") and raw_llm_diff in ("High Diff", "Extreme Diff") or det_diff == "Extreme Diff" and raw_llm_diff in ("Neg/No Diff", "Low Diff"):
-        final_difficulty = det_diff
+    if pin_diff in ("Neg/No Diff", "Low Diff") and raw_llm_diff in ("High Diff", "Extreme Diff") or pin_diff == "Extreme Diff" and raw_llm_diff in ("Neg/No Diff", "Low Diff"):
+        final_difficulty = pin_diff
     else:
-        final_difficulty = raw_llm_diff or det_diff
+        final_difficulty = raw_llm_diff or pin_diff
 
     cleaned_phases = [re.sub(r"(?im)^\s*Difficulty:\s*.*$", f"Difficulty: {final_difficulty}", p).strip() for p in phases]
 
@@ -1290,6 +1336,7 @@ def llm_explained_decision(
         "fallback": False,
         "fallback_reason": "llm_explanation",
         "fallback_detail": "LLM explanation applied to deterministic decision.",
+        "difficulty_source": "judge" if schema_verdict is not None else "fallback",
         "engine_verdict": engine,
     }
     return decision
@@ -1337,6 +1384,10 @@ def fallback_decision(smoke_baseline: dict[str, Any], reason: str, detail: str =
             "fallback": True,
             "fallback_reason": reason,
             "fallback_detail": detail,
+            # "judge" only when a schema verdict's difficulty was already on
+            # the smoke dict (voice call failed after the verdict landed);
+            # otherwise the difficulty is the deterministic fallback value.
+            "difficulty_source": "judge" if smoke_baseline.get("difficulty") else "fallback",
             "engine_verdict": engine,
         },
     }
@@ -1754,6 +1805,9 @@ async def _judge_fight_packet_inner(
     analyst_model = str(values.get("REFEREE_ANALYST_MODEL") or values.get("BATTLEBOT_LLM_MODEL") or "qwen3:8b")
     voice_model = str(values.get("REFEREE_VOICE_MODEL") or "hermes3:8b")
     use_2llm = str(values.get("BATTLEBOT_2LLM_ENABLED", "true")).casefold() in {"1", "true", "yes", "on"}
+    # Hoisted so the exception path below can see a schema verdict that
+    # landed before the voice call failed.
+    schema_verdict = None
 
     try:
         caller = ollama_caller or call_ollama
@@ -1767,7 +1821,6 @@ async def _judge_fight_packet_inner(
             # Primary judge path: schema-constrained G-Eval verdict. Engages only
             # for the real Ollama/LiteLLM caller; mock and custom callers keep the
             # legacy regex winner parsing via referee_winner_from_text().
-            schema_verdict = None
             schema_winner_name = None
             verdict_request_info: dict[str, Any] = {}
             if ollama_caller is None:
@@ -1783,16 +1836,27 @@ async def _judge_fight_packet_inner(
                     schema_winner_name = verdict_winner_name(schema_verdict, packet)
 
             referee_messages = build_referee_stage2_prompt(
-                packet, smoke, analyst_raw, decided_winner=schema_winner_name
+                packet,
+                smoke,
+                analyst_raw,
+                decided_winner=schema_winner_name,
+                decided_difficulty=schema_verdict.difficulty if schema_verdict is not None else None,
             )
             referee_raw = await _invoke_caller(caller, referee_messages, model=voice_model, env=env, format_json=True)
             _rfa = (packet.get("contender_a") or {}).get("canonical_name") or "Contender A"
             _rfb = (packet.get("contender_b") or {}).get("canonical_name") or "Contender B"
-            _rdiff = deterministic_difficulty(smoke)
+            # The stage-2 output's difficulty field must be the judge's when a
+            # schema verdict exists, or normalize fills a missing field with
+            # det_diff and the guard sees a false disagreement.
+            _rdiff = schema_verdict.difficulty if schema_verdict is not None else deterministic_difficulty(smoke)
             referee_raw, referee_structured = normalize_referee_output(referee_raw, _rfa, _rfb, _rdiff)
 
             decision = llm_explained_decision(smoke, referee_raw, packet=packet, schema_verdict=schema_verdict)
             if referee_structured:
+                # The stored draft difficulty must be the served difficulty:
+                # the voice model's raw value can still disagree wildly with
+                # the guard-resolved decision difficulty.
+                referee_structured["difficulty"] = decision.get("difficulty") or referee_structured.get("difficulty")
                 decision["referee_structured"] = referee_structured
             decision["analyst_breakdown"] = analyst_raw
             decision["analyst_model"] = analyst_model
@@ -1822,6 +1886,11 @@ async def _judge_fight_packet_inner(
             decision["presentation_packet"] = packet
             return decision
     except Exception as exc:
+        # If the voice call failed after the schema verdict succeeded, the
+        # judge's difficulty survives: fallback_decision prefers a
+        # difficulty already on the smoke dict over det_diff.
+        if schema_verdict is not None:
+            smoke["difficulty"] = schema_verdict.difficulty
         return fallback_decision(
             smoke,
             fallback_reason_for_exception(exc),

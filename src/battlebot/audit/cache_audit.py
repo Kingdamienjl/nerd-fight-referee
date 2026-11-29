@@ -29,6 +29,7 @@ import logging
 from typing import Any
 
 from battlebot.fight.cached_judge import form_name_for_contender
+from battlebot.fight.difficulty_scale import DIFFICULTY_SCALE_TEXT
 from battlebot.fight.rewrite_check import check_rewrite
 from battlebot.fight.rewrite_prompt import PROMPT_VERSION
 
@@ -82,6 +83,8 @@ REJUDGE_SYSTEM = (
     "Neg/No Diff, Low Diff, Mid Diff, High Diff, Extreme Diff. "
     "confidence must be exactly one of: low, medium, high. "
     "Do not add any other text."
+    "\n\nDifficulty scale — judge difficulty by these exact meanings:\n"
+    + DIFFICULTY_SCALE_TEXT
 )
 
 
@@ -226,8 +229,9 @@ def build_rejudge_messages(
         f"Fighter A: {name_a}\n"
         f"Fighter B: {name_b}\n\n"
         f"Analyst breakdown:\n{draft.get('analyst_breakdown') or ''}\n\n"
+        # Blind the ruler (DESIGN §7.1): the draft's difficulty is NOT
+        # shown — the re-judge decides it from the breakdown + evidence.
         f"Draft verdict: winner={draft_rs.get('predicted_winner')} "
-        f"difficulty={draft_rs.get('difficulty')} "
         f"confidence={draft_rs.get('confidence')}\n"
         f"Draft summary: {verdict.get('summary') or ''}\n"
         f"Draft reasoning: {verdict.get('reasoning') or ''}\n\n"

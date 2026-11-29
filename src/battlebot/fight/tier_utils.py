@@ -24,6 +24,12 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from battlebot.fight.difficulty_scale import (
+    form_labels_for_contender,
+    scope_key_for_contender,
+    select_scoped_segment,
+)
+
 LOGGER = logging.getLogger(__name__)
 
 DEFAULT_STOMP_TIER_GAP = 2.0
@@ -138,6 +144,31 @@ def fighter_tier(contender: dict[str, Any] | None) -> TierToken | None:
         return None
     power_scale = contender.get("power_scale") or {}
     return strongest_tier(power_scale.get("tier"))
+
+
+def scoped_fighter_tier(contender: dict[str, Any] | None) -> TierToken | None:
+    """Strongest tier for the form actually being fought, or None.
+
+    Reads only the tier segment for the contender's scoped form
+    (``difficulty_scale.select_scoped_segment``); a segment with no
+    parseable tier falls back to the whole-blob read (current
+    behaviour). Never raises: unparseable input returns None.
+    """
+    if not isinstance(contender, dict):
+        return None
+    power_scale = contender.get("power_scale") or {}
+    text = power_scale.get("tier")
+    if text is None:
+        return None
+    segment = select_scoped_segment(
+        str(text),
+        scope_key=scope_key_for_contender(contender),
+        labels=form_labels_for_contender(contender),
+    )
+    token = strongest_tier(segment)
+    if token is None:
+        token = strongest_tier(str(text))
+    return token
 
 
 def prefilter_enabled(env: dict[str, str] | None = None) -> bool:
@@ -297,6 +328,7 @@ def build_stomp_decision(
         "diagnostics": {
             "fallback": False,
             "pipeline": "tier_prefilter",
+            "difficulty_source": "stomp",
             "tier_gap": gap,
             "tier_gap_main_tiers": main_gap,
             "tier_gap_threshold": threshold,
@@ -322,15 +354,30 @@ def maybe_stomp_decision(
             return None
         contender_a = (packet or {}).get("contender_a")
         contender_b = (packet or {}).get("contender_b")
-        token_a = fighter_tier(contender_a)
-        token_b = fighter_tier(contender_b)
+        token_a = scoped_fighter_tier(contender_a)
+        token_b = scoped_fighter_tier(contender_b)
         if token_a is None or token_b is None:
             return None
         threshold = stomp_tier_gap(env)
         gap = abs(token_a.score - token_b.score)
-        if gap < threshold:
+        # No-new-stomps invariant (DESIGN §4 claim, enforced, not assumed):
+        # scoping lowers each side toward its base form, so it can also
+        # WIDEN the gap when the first segments are different eras
+        # (child Goku vs arrival Vegeta: 0.75 -> 4.0). A stomp fires only
+        # when the whole-blob reading ALSO clears the threshold — scoping
+        # can stop a peak-form stomp, never start one.
+        whole_a = fighter_tier(contender_a)
+        whole_b = fighter_tier(contender_b)
+        whole_gap = (
+            abs(whole_a.score - whole_b.score)
+            if whole_a is not None and whole_b is not None
+            else gap
+        )
+        if min(gap, whole_gap) < threshold:
             return None
         decision = build_stomp_decision(packet, token_a, token_b, threshold=threshold)
+        decision["diagnostics"]["tier_gap_scoped"] = gap
+        decision["diagnostics"]["tier_gap_whole_blob"] = whole_gap
         LOGGER.info(
             "tier_prefilter: STOMP %s (Tier %s) vs %s (Tier %s), gap=%.2f >= %.2f",
             (packet.get("contender_a") or {}).get("canonical_name"),

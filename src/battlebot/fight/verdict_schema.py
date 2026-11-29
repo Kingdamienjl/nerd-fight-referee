@@ -13,6 +13,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from battlebot.fight.difficulty_scale import DIFFICULTY_LABELS, DIFFICULTY_SCALE_TEXT
+
 
 class RubricScores(BaseModel):
     """Per-axis G-Eval style rubric scores, 1 (no edge) .. 5 (decisive).
@@ -74,6 +76,13 @@ class FightVerdict(BaseModel):
     )
     summary: str = Field(
         description="1-2 sentence verdict summary suitable for Discord"
+    )
+    difficulty: Literal["Neg/No Diff", "Low Diff", "Mid Diff", "High Diff", "Extreme Diff"] = Field(
+        description=(
+            "How hard the winner had to work, judged from the fight itself "
+            "(analyst breakdown + evidence), not from any engine number. "
+            "One of: " + ", ".join(DIFFICULTY_LABELS) + ". " + DIFFICULTY_SCALE_TEXT
+        )
     )
 
 
