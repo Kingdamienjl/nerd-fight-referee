@@ -27,6 +27,7 @@ services:
     - ./tests:/app/tests:ro
     environment:
       PYTHONPATH: /app/src:/app
+      BATTLEBOT_DIFFICULTY_MODE: 'a_only'
       BATTLEBOT_LLM_ENABLED: 'true'
       OLLAMA_BASE_URL: http://192.168.1.221:11434
       BATTLEBOT_LLM_MODEL: qwen3:8b
@@ -58,6 +59,7 @@ services:
     stop_grace_period: 45s
     environment:
       PYTHONPATH: /app/src:/app
+      BATTLEBOT_DIFFICULTY_MODE: 'a_only'
       REFEREE_WORKER_INTERVAL: '60'
       IDENTITY_ADJUDICATION_ENABLED: ${IDENTITY_ADJUDICATION_ENABLED:-0}
       OLLAMA_BASE_URL: http://192.168.1.221:11434
@@ -150,6 +152,7 @@ services:
     - ./tests:/app/tests:ro
     environment:
       PYTHONPATH: /app/src:/app
+      BATTLEBOT_DIFFICULTY_MODE: 'a_only'
       DATABASE_URL: ${DATABASE_URL:-postgresql://battlebot:change_me@postgres:5432/battlebot}
       DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL}
       LITELLM_BASE_URL: ${LITELLM_BASE_URL:-http://litellm:4000}

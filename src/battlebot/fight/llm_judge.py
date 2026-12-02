@@ -497,6 +497,28 @@ def build_prompt(packet: dict[str, Any], smoke_baseline: dict[str, Any]) -> list
     return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user_prompt}]
 
 
+# A-only difficulty mode (DESIGN §5 fallback, made the production
+# difficulty by the 2026-12-02 stamp after the schema judge failed its
+# gate on three judges): when BATTLEBOT_DIFFICULTY_MODE is a_only, the
+# served difficulty is always the deterministic label on scoped-form
+# inputs (det_diff). The schema judge still decides the WINNER; its
+# difficulty field is recorded in fight_verdict only and never pins the
+# narration or the guard. This is a DEDICATED selector — it does NOT
+# reuse BATTLEBOT_SCHEMA_JUDGE_ENABLED, which would also kill the
+# schema winner verdict.
+A_ONLY_DIFFICULTY_MODES = frozenset({"a_only", "a-only", "deterministic"})
+
+
+def difficulty_a_only_enabled(env: dict[str, str] | None = None) -> bool:
+    """True when the A-only difficulty selector is on for this call.
+
+    Reads the passed env mapping when one is given, else os.environ —
+    the same seam llm_enabled() uses.
+    """
+    values = env if env is not None else os.environ
+    return str(values.get("BATTLEBOT_DIFFICULTY_MODE", "")).strip().casefold() in A_ONLY_DIFFICULTY_MODES
+
+
 def deterministic_difficulty(smoke: dict[str, Any]) -> str:
     metrics = smoke.get("powerscaling_metrics") or {}
     speed_delta = abs(metrics.get("speed_delta") or metrics.get("speed_blitz_delta") or 0)
@@ -1236,6 +1258,7 @@ def llm_explained_decision(
     *,
     packet: dict[str, Any],
     schema_verdict: FightVerdict | None = None,
+    env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     from battlebot.fight.evidence_verdict_guard import (
         assumes_decisive_power,
@@ -1253,7 +1276,7 @@ def llm_explained_decision(
             quick = clean_llm_explanation(first_lines[0][:300], packet=packet)
     explanation = clean_llm_explanation("\n\n".join(phases) if phases else raw, packet=packet)
     if not explanation:
-        return fallback_decision(smoke, FALLBACK_OLLAMA_UNAVAILABLE, "LLM returned an empty explanation.")
+        return fallback_decision(smoke, FALLBACK_OLLAMA_UNAVAILABLE, "LLM returned an empty explanation.", env=env)
     concise_explanation = truncate_at_sentence_boundary(explanation, 5000)
     checked_text = quick + " " + concise_explanation
     violation = llm_output_violates_grounding(checked_text, smoke, packet=packet)
@@ -1264,6 +1287,7 @@ def llm_explained_decision(
             smoke,
             "grounding_guard",
             f"LLM explanation rejected by grounding guard: {violation}.",
+            env=env,
         )
         fallback["summary"] = deterministic_tactical_summary(smoke)
         fallback["win_condition"] = fallback["summary"]
@@ -1275,6 +1299,7 @@ def llm_explained_decision(
             smoke,
             "entity_grounding_guard",
             f"LLM explanation rejected by entity grounding guard: {'; '.join(entity_violations)}.",
+            env=env,
         )
         fallback["summary"] = deterministic_tactical_summary(smoke)
         fallback["win_condition"] = fallback["summary"]
@@ -1284,7 +1309,7 @@ def llm_explained_decision(
         return fallback
     if (packet.get("rules") or {}).get("conditional_assessment") and len(phases) < 2 and not quick:
         # Only fallback if the model genuinely failed to generate narrative phases and quick verdict
-        fallback = fallback_decision(smoke, "incomplete_evidence_assessment", "The model did not provide a complete narrative breakdown.")
+        fallback = fallback_decision(smoke, "incomplete_evidence_assessment", "The model did not provide a complete narrative breakdown.", env=env)
         fallback["winner"] = smoke.get("winner") or "Unresolved"
         fallback["quick_verdict"] = "A complete interaction assessment is unavailable. The raw-stat lean is insufficient to establish how the fighters' counters would interact."
         fallback["narrative_phases"] = phases if len(phases) == 3 else generate_fallback_phases(fallback, packet)
@@ -1294,11 +1319,14 @@ def llm_explained_decision(
     referee = referee_verdict(smoke, raw, concise_explanation, packet=packet, schema_verdict=schema_verdict)
     
     det_diff = deterministic_difficulty(smoke)
+    # A-only mode: the deterministic label on scoped inputs is the
+    # production difficulty — the schema judge's difficulty never pins.
+    a_only = difficulty_a_only_enabled(env)
     # Wild disagreement resolves toward the schema judge's difficulty, not
     # the deterministic label: the judge read the fight, the engine only
     # read peak-form numbers. Without a schema verdict the deterministic
     # label is still the pin (fallback).
-    pin_diff = schema_verdict.difficulty if schema_verdict is not None else det_diff
+    pin_diff = det_diff if a_only else (schema_verdict.difficulty if schema_verdict is not None else det_diff)
     raw_llm_diff = next((d for d in DIFFICULTIES if re.search(r"(?im)^\s*Difficulty:\s*" + re.escape(d) + r"[.\s]*$", raw)), None)
     if pin_diff in ("Neg/No Diff", "Low Diff") and raw_llm_diff in ("High Diff", "Extreme Diff") or pin_diff == "Extreme Diff" and raw_llm_diff in ("Neg/No Diff", "Low Diff"):
         final_difficulty = pin_diff
@@ -1336,19 +1364,23 @@ def llm_explained_decision(
         "fallback": False,
         "fallback_reason": "llm_explanation",
         "fallback_detail": "LLM explanation applied to deterministic decision.",
-        "difficulty_source": "judge" if schema_verdict is not None else "fallback",
+        "difficulty_source": "a_only" if a_only else ("judge" if schema_verdict is not None else "fallback"),
         "engine_verdict": engine,
     }
     return decision
 
 
 
-def fallback_decision(smoke_baseline: dict[str, Any], reason: str, detail: str = "") -> dict[str, Any]:
+def fallback_decision(smoke_baseline: dict[str, Any], reason: str, detail: str = "", *, env: dict[str, str] | None = None) -> dict[str, Any]:
     engine = engine_verdict(smoke_baseline)
     explanation = smoke_baseline.get("summary") or "LLM judge unavailable; using deterministic fallback."
     packet = smoke_baseline.get("presentation_packet") or {}
     fb_phases = generate_fallback_phases(smoke_baseline, packet)
-    diff = smoke_baseline.get("difficulty") or deterministic_difficulty(smoke_baseline)
+    # A-only mode: the deterministic label is the production difficulty —
+    # a difficulty preset on the smoke dict (the B-path exception preset)
+    # is never carried through here.
+    a_only = difficulty_a_only_enabled(env)
+    diff = deterministic_difficulty(smoke_baseline) if a_only else (smoke_baseline.get("difficulty") or deterministic_difficulty(smoke_baseline))
     return {
         "title": "Nerd Fight Referee Decision",
         "winner": smoke_baseline.get("winner"),
@@ -1387,7 +1419,13 @@ def fallback_decision(smoke_baseline: dict[str, Any], reason: str, detail: str =
             # "judge" only when a schema verdict's difficulty was already on
             # the smoke dict (voice call failed after the verdict landed);
             # otherwise the difficulty is the deterministic fallback value.
-            "difficulty_source": "judge" if smoke_baseline.get("difficulty") else "fallback",
+            # Under A-only the served difficulty is the production
+            # deterministic label, so the source is "a_only".
+            "difficulty_source": (
+                "a_only"
+                if a_only
+                else ("judge" if smoke_baseline.get("difficulty") else "fallback")
+            ),
             "engine_verdict": engine,
         },
     }
@@ -1782,6 +1820,7 @@ async def judge_fight_packet(
             smoke,
             FALLBACK_TIMEOUT,
             "LLM judge exceeded the total wait budget; using deterministic explanation.",
+            env=env,
         )
 
 
@@ -1797,9 +1836,9 @@ async def _judge_fight_packet_inner(
     if "powerscaling_metrics" not in smoke:
         smoke["powerscaling_metrics"] = compute_deterministic_powerscaling_metrics(packet)
     if packet.get("errors"):
-        return fallback_decision(smoke, "profile_unavailable", "Resolve profile errors before narration.")
+        return fallback_decision(smoke, "profile_unavailable", "Resolve profile errors before narration.", env=env)
     if not llm_enabled(env):
-        return fallback_decision(smoke, FALLBACK_LLM_DISABLED, "LLM judge disabled; using deterministic fallback.")
+        return fallback_decision(smoke, FALLBACK_LLM_DISABLED, "LLM judge disabled; using deterministic fallback.", env=env)
 
     values = env or os.environ
     analyst_model = str(values.get("REFEREE_ANALYST_MODEL") or values.get("BATTLEBOT_LLM_MODEL") or "qwen3:8b")
@@ -1808,6 +1847,10 @@ async def _judge_fight_packet_inner(
     # Hoisted so the exception path below can see a schema verdict that
     # landed before the voice call failed.
     schema_verdict = None
+    # A-only mode is read once for the whole pipeline: the selector gates
+    # the stage-2 pin, the normalize fill, the guard, and the exception
+    # preset below — all from this one value.
+    a_only = difficulty_a_only_enabled(env)
 
     try:
         caller = ollama_caller or call_ollama
@@ -1840,18 +1883,21 @@ async def _judge_fight_packet_inner(
                 smoke,
                 analyst_raw,
                 decided_winner=schema_winner_name,
-                decided_difficulty=schema_verdict.difficulty if schema_verdict is not None else None,
+                # A-only: never pin the judge's difficulty — stage-2 falls
+                # back to det_diff inside build_referee_stage2_prompt.
+                decided_difficulty=None if a_only else (schema_verdict.difficulty if schema_verdict is not None else None),
             )
             referee_raw = await _invoke_caller(caller, referee_messages, model=voice_model, env=env, format_json=True)
             _rfa = (packet.get("contender_a") or {}).get("canonical_name") or "Contender A"
             _rfb = (packet.get("contender_b") or {}).get("canonical_name") or "Contender B"
             # The stage-2 output's difficulty field must be the judge's when a
             # schema verdict exists, or normalize fills a missing field with
-            # det_diff and the guard sees a false disagreement.
-            _rdiff = schema_verdict.difficulty if schema_verdict is not None else deterministic_difficulty(smoke)
+            # det_diff and the guard sees a false disagreement. A-only: the
+            # fill is always det_diff — the judge's label never leaks in.
+            _rdiff = deterministic_difficulty(smoke) if a_only else (schema_verdict.difficulty if schema_verdict is not None else deterministic_difficulty(smoke))
             referee_raw, referee_structured = normalize_referee_output(referee_raw, _rfa, _rfb, _rdiff)
 
-            decision = llm_explained_decision(smoke, referee_raw, packet=packet, schema_verdict=schema_verdict)
+            decision = llm_explained_decision(smoke, referee_raw, packet=packet, schema_verdict=schema_verdict, env=env)
             if referee_structured:
                 # The stored draft difficulty must be the served difficulty:
                 # the voice model's raw value can still disagree wildly with
@@ -1882,19 +1928,21 @@ async def _judge_fight_packet_inner(
             return decision
         else:
             raw = await _invoke_caller(caller, build_prompt(packet, smoke), model=analyst_model, env=env)
-            decision = llm_explained_decision(smoke, raw, packet=packet)
+            decision = llm_explained_decision(smoke, raw, packet=packet, env=env)
             decision["presentation_packet"] = packet
             return decision
     except Exception as exc:
         # If the voice call failed after the schema verdict succeeded, the
         # judge's difficulty survives: fallback_decision prefers a
-        # difficulty already on the smoke dict over det_diff.
-        if schema_verdict is not None:
+        # difficulty already on the smoke dict over det_diff. A-only: the
+        # preset is skipped — fallback_decision serves det_diff.
+        if schema_verdict is not None and not a_only:
             smoke["difficulty"] = schema_verdict.difficulty
         return fallback_decision(
             smoke,
             fallback_reason_for_exception(exc),
             f"LLM referee unavailable; using deterministic explanation. {exc}",
+            env=env,
         )
 
 
