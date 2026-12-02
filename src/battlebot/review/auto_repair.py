@@ -1909,17 +1909,32 @@ async def repair_profile(
     fast_path_profile = copy.deepcopy(profile)
     fast_path_collapsed = _collapse_duplicate_source_ids(fast_path_profile)
 
-    # Fast path: a profile an earlier repair pass already brought to a
-    # battle-ready state (provisional/verified + battle_eligible) whose
-    # approval blockers are now empty can be promoted through the normal
-    # approval gate without re-fetching sources. approve_profile re-runs
-    # approval_blockers and schema validation itself, so no gate is skipped.
+    # Fast path: a profile whose approval blockers are now empty can be
+    # promoted through the normal approval gate without re-fetching
+    # sources. approve_profile re-runs approval_blockers and schema
+    # validation itself, so no gate is skipped. No status or battle_eligible
+    # precondition: a needs_review file can already be structurally ready
+    # (an earlier repair pass fixed it but the promotion never fired
+    # because the file's status was never flipped to provisional/verified),
+    # and such files would otherwise sit parked forever -- the full repair
+    # path only promotes when a fresh fetch supplies a promotion source, so
+    # an unchanged ready file never promotes. One guard stays: a
+    # harvest-time source_identity_mismatch label means the page the
+    # profile was built from never matched its name, and the approval gate
+    # does not re-check identity, so such files stay out of the automatic
+    # fast path (a repair run, which fetches and identity-matches, is the
+    # route that can clear the label).
+    generation = fast_path_profile.get("generation")
+    identity_mismatch = "source_identity_mismatch" in (
+        generation.get("ineligible_reasons") or []
+        if isinstance(generation, dict)
+        else []
+    )
     if (
         promote_if_valid
         and not dry_run
         and not choose_source_id
-        and profile.get("battle_eligible")
-        and profile.get("status") in {"provisional", "verified"}
+        and not identity_mismatch
         and not service.approval_blockers(fast_path_profile)
     ):
         if fast_path_collapsed:

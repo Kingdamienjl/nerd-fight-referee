@@ -47,6 +47,44 @@ def profile_data(*, missing_core=True):
     }
 
 
+def ready_profile_data():
+    """A structurally ready profile still filed as needs_review.
+
+    Mirrors a parked-ready file: status needs_review, battle_eligible
+    False, no approval blockers. The revision timestamp is required by
+    the schema eligibility contract (CharacterProfile
+    ._has_revision_metadata).
+    """
+    data = profile_data(missing_core=False)
+    data["power_scale"]["attack_potency"] = {
+        "text": "City level",
+        "source_ids": ["source-1"],
+        "confidence": 0.8,
+    }
+    data["power_scale"]["speed"] = {
+        "text": "Supersonic",
+        "source_ids": ["source-1"],
+        "confidence": 0.8,
+    }
+    data["power_scale"]["durability"] = {
+        "text": "City level",
+        "source_ids": ["source-1"],
+        "confidence": 0.8,
+    }
+    data["abilities"] = [
+        {
+            "id": "ability-1",
+            "name": "Flight",
+            "description": "Can fly.",
+            "source_ids": ["source-1"],
+            "confidence": 0.8,
+        }
+    ]
+    data["sources"][0]["revision_timestamp"] = "2026-01-01T00:00:00Z"
+    data["approval_blockers"] = []
+    return data
+
+
 def character_profile(name: str, franchise: str, category: str) -> dict:
     data = profile_data(missing_core=True)
     data["name"] = name
@@ -312,6 +350,84 @@ class AutoRepairTests(unittest.IsolatedAsyncioTestCase):
             generated_exists = (generated / "comic" / "dc" / "batman.yaml").exists()
 
         self.assertTrue(result.promoted)
+        self.assertTrue(generated_exists)
+
+    async def test_fast_path_promotes_ready_needs_review_profile_without_fetching(self):
+        async def fail_fetch(source):
+            raise AssertionError("fast path must not fetch sources")
+
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir) / "profiles"
+            needs_review = root / "needs_review"
+            generated = root / "generated"
+            path = needs_review / "comic" / "dc" / "batman.yaml"
+            write_profile(path, ready_profile_data())
+
+            with patch("battlebot.review.auto_repair.fetch_source_fields", fail_fetch):
+                result = await auto_repair.repair_profile(
+                    path,
+                    promote_if_valid=True,
+                    needs_review_dir=needs_review,
+                    generated_dir=generated,
+                    notes_path=root / "review_notes.yaml",
+                )
+            generated_exists = (generated / "comic" / "dc" / "batman.yaml").exists()
+
+        self.assertTrue(result.promoted)
+        self.assertFalse(result.changed)
+        self.assertTrue(generated_exists)
+
+    async def test_fast_path_skips_identity_mismatched_ready_profile(self):
+        data = ready_profile_data()
+        data["generation"]["ineligible_reasons"] = ["source_identity_mismatch"]
+
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir) / "profiles"
+            needs_review = root / "needs_review"
+            generated = root / "generated"
+            path = needs_review / "comic" / "dc" / "batman.yaml"
+            write_profile(path, data)
+
+            with patch("battlebot.review.auto_repair.fetch_source_fields", fake_fetch_no_fields):
+                result = await auto_repair.repair_profile(
+                    path,
+                    promote_if_valid=True,
+                    needs_review_dir=needs_review,
+                    generated_dir=generated,
+                    notes_path=root / "review_notes.yaml",
+                )
+            generated_exists = (generated / "comic" / "dc" / "batman.yaml").exists()
+
+        self.assertFalse(result.promoted)
+        self.assertFalse(generated_exists)
+
+    async def test_fast_path_still_promotes_provisional_profile(self):
+        async def fail_fetch(source):
+            raise AssertionError("fast path must not fetch sources")
+
+        data = ready_profile_data()
+        data["status"] = "provisional"
+        data["battle_eligible"] = True
+
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir) / "profiles"
+            needs_review = root / "needs_review"
+            generated = root / "generated"
+            path = needs_review / "comic" / "dc" / "batman.yaml"
+            write_profile(path, data)
+
+            with patch("battlebot.review.auto_repair.fetch_source_fields", fail_fetch):
+                result = await auto_repair.repair_profile(
+                    path,
+                    promote_if_valid=True,
+                    needs_review_dir=needs_review,
+                    generated_dir=generated,
+                    notes_path=root / "review_notes.yaml",
+                )
+            generated_exists = (generated / "comic" / "dc" / "batman.yaml").exists()
+
+        self.assertTrue(result.promoted)
+        self.assertFalse(result.changed)
         self.assertTrue(generated_exists)
 
     async def test_invalid_repaired_profile_remains_in_needs_review(self):
