@@ -28,8 +28,7 @@ from battlebot.audit.profile_audit import (
     rank_fighters,
 )
 from battlebot.audit.runner import _cap, _fights, summarize, write_report
-
-PROMPT_VERSION = "9a1f7a3048e1e0dfb9c2a0715c9a8c8e"
+from battlebot.fight.rewrite_prompt import PROMPT_VERSION
 
 
 def _draft_rs(winner="Goku", difficulty="Low Diff"):

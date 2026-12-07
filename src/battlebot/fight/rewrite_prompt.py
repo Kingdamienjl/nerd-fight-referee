@@ -47,7 +47,7 @@ MUST rules, in order. Every rule is a requirement, not a suggestion. A rewrite t
 
 7. Keep every grounding fact from the draft. Drop nothing that decides the fight. Add no new feats, abilities, or outcomes. Use only facts present in the draft and the analyst breakdown. Never invent feats, abilities, or outcomes. Never change the winner or the difficulty.
 
-8. Remove every banned word: counterplay, leverage, thresholds, deployment, tempo. Remove every bare tier label (a power or speed scale label stated without plain-words meaning in the same sentence): either drop the label or state what it means in plain words in the same sentence.
+8. Remove EVERY tier word, anywhere in your output -- phases, quick verdict, AND analogies. NEVER write these words or phrases: level, tier, Universe, Multiverse, Planet, FTL, hypersonic, subsonic, relativistic, city block, country level, or any tier code like 8-C or 4-B. A tier word is a failure even with plain-words meaning next to it. If the draft or breakdown contains a tier word, translate it into plain fight words and drop the label: say what the fighter can or cannot do, using concrete objects for scale (door, wall, house, building, mountain, boulder) and verbs like flatten, shatter, knock down, smash -- never "level". For analogies, use concrete objects only: "her best punch cracks a wooden door; his warm-up flattens a house" -- never tier-scale nouns like city block, country, or planet. Also remove every banned word: counterplay, leverage, thresholds, deployment, tempo.
 
 9. Use verbs, not nouns: describe what each fighter can or cannot do, not abstract nouns for their options. If a sentence cannot be said in one breath, split it.
 
@@ -71,4 +71,4 @@ ANALYST BREAKDOWN:
 
 # md5(REWRITE_SYSTEM + "\n" + source of build_rewrite_prompt). See the
 # module docstring. Do not change this constant without changing the prompt.
-PROMPT_VERSION = "9a1f7a3048e1e0dfb9c2a0715c9a8c8e"
+PROMPT_VERSION = "69c03d76c945303d1fa83654cbf0427e"
