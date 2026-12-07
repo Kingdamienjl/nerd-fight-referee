@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import time
 from typing import Any
 
 import httpx
@@ -25,6 +26,7 @@ from battlebot.fight.difficulty_scale import (
     scope_key_for_contender,
     select_scoped_segment,
 )
+from battlebot.fight.numbers_guard import check_numbers
 from battlebot.fight.personality import (
     DIFFICULTIES,
     generate_fallback_phases,
@@ -714,6 +716,7 @@ def build_analyst_prompt(packet: dict[str, Any], smoke_baseline: dict[str, Any])
         f"Contender B Physical Viability vs A: {'Effective kinetic strikes' if metrics['physical_damage_effective_b'] else 'Ineffective kinetic strikes; must rely on durability-negation hax'}",
         "RAW LITERAL SIMULATION RULES: Separate energy systems remain distinct. Characters CANNOT absorb, manipulate, or adapt to foreign energies without verified cross-system feats.",
         "ZERO INVENTED POWERS: Do NOT grant powers not listed in the cards (e.g. Flash does NOT have optical invisibility; Hulk does NOT have multilocation or conceptual manipulation).",
+        "ZERO INVENTED NUMBERS: Only use numbers stated in the evidence; never convert a qualitative tier into a number (e.g. do NOT turn 'Massively Hypersonic+' into a m/s figure).",
         "==================================================",
         "Compact packet evidence for both contenders:",
         json.dumps(evidence, sort_keys=True),
@@ -1454,6 +1457,8 @@ LITELLM_KNOWN_MODELS = frozenset(
         "referee-default-fallback",
         "referee-reasoning",
         "referee-reasoning-fallback",
+        # Cloud judge (gpt-oss-120b on Together, via the proxy).
+        "referee-cloud-judge",
         # SB rewrite groups: only the -fallback twins need listing;
         # the primaries pass through _litellm_model_name unchanged.
         "referee-rewrite-gemini-fallback",
@@ -1467,6 +1472,24 @@ LITELLM_MODEL_ALIASES = {
     "hermes3:8b": "referee-voice",
     "qwen2.5:3b": "referee-default",
 }
+
+
+# Cloud judge (gpt-oss-120b on Together, served via the LiteLLM proxy as
+# the "referee-cloud-judge" group). Interactive fights only: the analyst
+# and the schema verdict judge run on the cloud model; the local 8B is
+# the fallback when the cloud call errors or the numbers guardrail
+# rejects the analysis. A-only stays the difficulty engine — the model
+# never decides difficulty.
+CLOUD_JUDGE_MODEL_GROUP = "referee-cloud-judge"
+CLOUD_JUDGE_MODEL_GROUPS = frozenset({CLOUD_JUDGE_MODEL_GROUP})
+# gpt-oss-120b is a reasoning model: it needs a large output budget
+# (the Dec 7 analyst test used 32768) or it truncates mid-analysis.
+CLOUD_JUDGE_MAX_TOKENS = 32768
+# Together serverless pricing for openai/gpt-oss-120b (verified 2026-11-29).
+CLOUD_JUDGE_INPUT_USD_PER_M = 0.15
+CLOUD_JUDGE_OUTPUT_USD_PER_M = 0.60
+LOCAL_ANALYST_MODEL = "qwen3:8b"
+LOCAL_VERDICT_MODEL = "referee-judge"
 
 
 def _litellm_model_name(requested: str) -> str:
@@ -1542,18 +1565,24 @@ async def call_ollama(
         if fallback_group in LITELLM_KNOWN_MODELS and fallback_group != litellm_model:
             groups.append(fallback_group)
         for grp in groups:
-            # Cloud rewrite groups (Gemini/Together) get a clean OpenAI
-            # body: Gemini 400s on the Ollama-only "options" extra_body
+            # Cloud groups (Gemini/Together rewrite groups, and the
+            # gpt-oss-120b cloud judge) get a clean OpenAI body:
+            # Gemini 400s on the Ollama-only "options" extra_body
             # (Unknown name "options") and "think" is qwen3-only.
-            is_cloud_rewrite = grp.startswith("referee-rewrite-")
+            is_cloud_group = grp.startswith("referee-rewrite-") or grp in CLOUD_JUDGE_MODEL_GROUPS
+            # A reasoning model truncates mid-analysis on a small
+            # budget: the cloud judge gets at least CLOUD_JUDGE_MAX_TOKENS.
+            effective_max_tokens = num_predict
+            if grp in CLOUD_JUDGE_MODEL_GROUPS:
+                effective_max_tokens = max(num_predict, CLOUD_JUDGE_MAX_TOKENS)
             body: dict[str, Any] = {
                 "model": grp,
                 "messages": messages,
                 "stream": False,
                 "temperature": temperature,
-                "max_tokens": num_predict,
+                "max_tokens": effective_max_tokens,
             }
-            if not is_cloud_rewrite:
+            if not is_cloud_group:
                 body["think"] = False  # qwen3 thinks by default; keep parity with direct path
                 body["extra_body"] = {"options": {"num_ctx": num_ctx}}
             if json_schema is not None:
@@ -1660,6 +1689,10 @@ async def call_ollama(
         request_info["provider"] = _served_provider
         request_info["model_group"] = _served_by
     data = response.json()
+    if request_info is not None:
+        _usage = data.get("usage") or {}
+        if _usage:
+            request_info["usage"] = _usage
     if _served_provider == "litellm":
         try:
             return str(data["choices"][0]["message"]["content"] or "")
@@ -1739,9 +1772,13 @@ async def request_fight_verdict(
     except Exception:
         return None
     model = str(values.get("REFEREE_VERDICT_MODEL") or "referee-judge")
-    if _llm_provider(values) == "ollama" and model.startswith("referee-"):
-        # Direct Ollama has no referee-* model groups; use the analyst tag.
-        model = str(values.get("BATTLEBOT_LLM_MODEL") or values.get("REFEREE_MODEL") or "qwen3:8b")
+    # Cloud verdict falls back to the local schema judge when the cloud
+    # call fails (transport error or two validation failures); a local-only
+    # setup has one candidate and behaves exactly as before.
+    _verdict_fallback = str(values.get("REFEREE_VERDICT_FALLBACK_MODEL") or LOCAL_VERDICT_MODEL)
+    candidate_models = [model]
+    if _verdict_fallback and _verdict_fallback != model:
+        candidate_models.append(_verdict_fallback)
     num_predict = int(values.get("BATTLEBOT_VERDICT_NUM_PREDICT") or 1024)
     # The verdict prompt carries the full evidence packet (~13k tokens for
     # composite profiles); give it a large context window and a generous
@@ -1752,29 +1789,43 @@ async def request_fight_verdict(
     messages = build_verdict_prompt(packet, smoke, analyst_breakdown)
     effective_caller = caller or call_ollama
     last_error: Exception | None = None
-    for _attempt in range(2):  # initial attempt + one retry on validation failure
-        try:
-            raw = await _invoke_caller(
-                effective_caller,
-                messages,
-                model=model,
-                env=env,
-                json_schema=schema,
-                temperature=0.0,
-                num_predict=num_predict,
-                num_ctx=num_ctx,
-                timeout=timeout,
-                request_info=call_info,
-            )
-        except Exception as exc:
-            last_error = exc
-            break
-        try:
-            return FightVerdict.model_validate_json(raw)
-        except ValidationError as exc:
-            last_error = exc
-            LOGGER.warning("FightVerdict validation failed (attempt %d): %s", _attempt + 1, exc)
+    for candidate in candidate_models:
+        candidate_model = candidate
+        if _llm_provider(values) == "ollama" and candidate_model.startswith("referee-"):
+            # Direct Ollama has no referee-* model groups; use the analyst tag.
+            candidate_model = str(values.get("BATTLEBOT_LLM_MODEL") or values.get("REFEREE_MODEL") or "qwen3:8b")
+        _transport_failed = False
+        for _attempt in range(2):  # initial attempt + one retry on validation failure
+            try:
+                raw = await _invoke_caller(
+                    effective_caller,
+                    messages,
+                    model=candidate_model,
+                    env=env,
+                    json_schema=schema,
+                    temperature=0.0,
+                    num_predict=num_predict,
+                    num_ctx=num_ctx,
+                    timeout=timeout,
+                    request_info=call_info,
+                )
+            except Exception as exc:
+                last_error = exc
+                _transport_failed = True
+                break
+            try:
+                return FightVerdict.model_validate_json(raw)
+            except ValidationError as exc:
+                last_error = exc
+                LOGGER.warning("FightVerdict validation failed (attempt %d): %s", _attempt + 1, exc)
+                continue
+        if _transport_failed and candidate != candidate_models[-1]:
+            LOGGER.warning("Schema verdict call failed on %s, trying fallback: %r", candidate, last_error)
             continue
+        if not _transport_failed:
+            # Both attempts were validation failures; try the next candidate.
+            continue
+        break
     if last_error is not None:
         LOGGER.warning("Schema-constrained verdict unavailable, using regex fallback: %r", last_error)
     return None
@@ -1824,6 +1875,132 @@ async def judge_fight_packet(
         )
 
 
+
+
+def _cloud_judge_cost_usd(request_info: dict[str, Any] | None) -> float:
+    """Cost in USD of a cloud-judge call, from its serving info.
+
+    0.0 for local calls (no usage, or a non-cloud model group) and when
+    the proxy did not return usage. Rates are Together serverless for
+    openai/gpt-oss-120b: $0.15 / $0.60 per 1M in/out tokens.
+    """
+    if not request_info:
+        return 0.0
+    if request_info.get("model_group") not in CLOUD_JUDGE_MODEL_GROUPS:
+        return 0.0
+    usage = request_info.get("usage") or {}
+    prompt_tokens = usage.get("prompt_tokens", 0) or 0
+    completion_tokens = usage.get("completion_tokens", 0) or 0
+    return round(
+        (
+            prompt_tokens * CLOUD_JUDGE_INPUT_USD_PER_M
+            + completion_tokens * CLOUD_JUDGE_OUTPUT_USD_PER_M
+        )
+        / 1_000_000,
+        6,
+    )
+
+
+async def _run_local_analyst(
+    caller: Any,
+    messages: list[dict[str, str]],
+    *,
+    env: dict[str, str] | None = None,
+    fallback_model: str,
+) -> dict[str, Any]:
+    """Run the analyst on the local model; returns the serving record."""
+    info: dict[str, Any] = {}
+    t0 = time.perf_counter()
+    text = await _invoke_caller(caller, messages, model=fallback_model, env=env, request_info=info)
+    return {
+        "text": text,
+        "served_by": "local",
+        "guardrail": "not_applicable",
+        "ungrounded": [],
+        "seconds": round(time.perf_counter() - t0, 1),
+        "usage": info.get("usage"),
+        "model": fallback_model,
+        "model_group": info.get("model_group"),
+        "cloud_cost_usd": 0.0,
+    }
+
+
+async def _run_analyst_with_fallback(
+    caller: Any,
+    messages: list[dict[str, str]],
+    packet: dict[str, Any],
+    smoke: dict[str, Any],
+    *,
+    env: dict[str, str] | None = None,
+    primary_model: str,
+    fallback_model: str,
+) -> dict[str, Any]:
+    """Run the analyst call with a cloud primary and a local fallback.
+
+    Returns a serving record: text, served_by ("cloud" | "local"),
+    guardrail ("pass" | "rejected" | "not_applicable"), ungrounded numbers,
+    seconds, usage, model, model_group, cloud_cost_usd.
+
+    When the primary is the cloud judge: a call error OR a numbers
+    guardrail rejection falls back to the local analyst for that fight
+    (never serve an analysis with an ungrounded number, never fail the
+    fight outright). When the primary is local, behaviour is unchanged:
+    a call error raises and the caller uses the placeholder text.
+    The guardrail runs on cloud output only — local-analyst behaviour
+    is untouched.
+    """
+    primary_is_cloud = primary_model in CLOUD_JUDGE_MODEL_GROUPS
+    info: dict[str, Any] = {}
+    t0 = time.perf_counter()
+    try:
+        text = await _invoke_caller(caller, messages, model=primary_model, env=env, request_info=info)
+    except Exception as exc:
+        if not primary_is_cloud:
+            raise
+        LOGGER.warning("Cloud analyst call failed (%r); falling back to local %s", exc, fallback_model)
+        return await _run_local_analyst(caller, messages, env=env, fallback_model=fallback_model)
+    seconds = round(time.perf_counter() - t0, 1)
+    served_cloud = info.get("model_group") in CLOUD_JUDGE_MODEL_GROUPS
+    if primary_is_cloud and served_cloud:
+        evidence = [
+            json.dumps(packet, default=str),
+            json.dumps(smoke, default=str),
+            *(m.get("content", "") for m in messages),
+        ]
+        guard = check_numbers(text, evidence)
+        if not guard["ok"]:
+            LOGGER.warning(
+                "Cloud analyst rejected by numbers guardrail (ungrounded=%s); falling back to local %s",
+                guard["ungrounded"],
+                fallback_model,
+            )
+            local = await _run_local_analyst(caller, messages, env=env, fallback_model=fallback_model)
+            local["guardrail"] = "rejected"
+            local["ungrounded"] = guard["ungrounded"]
+            return local
+        return {
+            "text": text,
+            "served_by": "cloud",
+            "guardrail": "pass",
+            "ungrounded": [],
+            "seconds": seconds,
+            "usage": info.get("usage"),
+            "model": primary_model,
+            "model_group": info.get("model_group"),
+            "cloud_cost_usd": _cloud_judge_cost_usd(info),
+        }
+    return {
+        "text": text,
+        "served_by": "local",
+        "guardrail": "not_applicable",
+        "ungrounded": [],
+        "seconds": seconds,
+        "usage": info.get("usage"),
+        "model": primary_model,
+        "model_group": info.get("model_group"),
+        "cloud_cost_usd": 0.0,
+    }
+
 async def _judge_fight_packet_inner(
     packet: dict[str, Any],
     smoke_baseline: dict[str, Any] | None = None,
@@ -1856,10 +2033,31 @@ async def _judge_fight_packet_inner(
         caller = ollama_caller or call_ollama
         if use_2llm and (ollama_caller is None or getattr(ollama_caller, "is_2llm", False)):
             analyst_messages = build_analyst_prompt(packet, smoke)
+            analyst_fallback_model = str(values.get("REFEREE_ANALYST_FALLBACK_MODEL") or LOCAL_ANALYST_MODEL)
             try:
-                analyst_raw = await _invoke_caller(caller, analyst_messages, model=analyst_model, env=env)
+                analyst_result = await _run_analyst_with_fallback(
+                    caller,
+                    analyst_messages,
+                    packet,
+                    smoke,
+                    env=env,
+                    primary_model=analyst_model,
+                    fallback_model=analyst_fallback_model,
+                )
+                analyst_raw = analyst_result["text"]
             except Exception as analyst_exc:
                 analyst_raw = f"Tactical analysis unavailable: {analyst_exc}"
+                analyst_result = {
+                    "text": analyst_raw,
+                    "served_by": "unavailable",
+                    "guardrail": "not_applicable",
+                    "ungrounded": [],
+                    "seconds": 0.0,
+                    "usage": None,
+                    "model": analyst_model,
+                    "model_group": None,
+                    "cloud_cost_usd": 0.0,
+                }
 
             # Primary judge path: schema-constrained G-Eval verdict. Engages only
             # for the real Ollama/LiteLLM caller; mock and custom callers keep the
@@ -1906,7 +2104,17 @@ async def _judge_fight_packet_inner(
                 decision["referee_structured"] = referee_structured
             decision["analyst_breakdown"] = analyst_raw
             decision["analyst_model"] = analyst_model
+            decision["analyst_served_by"] = analyst_result.get("served_by")
+            decision["analyst_guardrail"] = analyst_result.get("guardrail")
             decision["voice_model"] = voice_model
+            if analyst_result.get("served_by") == "cloud":
+                LOGGER.info(
+                    "Cloud analyst served fight: model=%s seconds=%s cost_usd=%s guardrail=%s",
+                    analyst_result.get("model"),
+                    analyst_result.get("seconds"),
+                    analyst_result.get("cloud_cost_usd"),
+                    analyst_result.get("guardrail"),
+                )
             if schema_verdict is not None:
                 decision["fight_verdict"] = schema_verdict.model_dump()
             if "diagnostics" in decision and isinstance(decision["diagnostics"], dict):
@@ -1914,6 +2122,10 @@ async def _judge_fight_packet_inner(
                     "2-llm-dynamic+schema-verdict" if schema_verdict is not None else "2-llm-dynamic"
                 )
                 decision["diagnostics"]["analyst_model"] = analyst_model
+                decision["diagnostics"]["analyst_served_by"] = analyst_result.get("served_by")
+                decision["diagnostics"]["analyst_guardrail"] = analyst_result.get("guardrail")
+                decision["diagnostics"]["analyst_seconds"] = analyst_result.get("seconds")
+                decision["diagnostics"]["analyst_cloud_cost_usd"] = analyst_result.get("cloud_cost_usd")
                 decision["diagnostics"]["voice_model"] = voice_model
                 decision["diagnostics"]["verdict_source"] = (
                     "schema_verdict" if schema_verdict is not None else "regex_text_fallback"
@@ -1924,6 +2136,17 @@ async def _judge_fight_packet_inner(
                     )
                     if verdict_request_info.get("model_group"):
                         decision["diagnostics"]["verdict_served_by"] = verdict_request_info["model_group"]
+                    verdict_cost = _cloud_judge_cost_usd(verdict_request_info)
+                    decision["diagnostics"]["verdict_cloud_cost_usd"] = verdict_cost
+                    decision["diagnostics"]["cloud_cost_usd"] = round(
+                        (analyst_result.get("cloud_cost_usd") or 0.0) + verdict_cost, 6
+                    )
+                    if verdict_cost:
+                        LOGGER.info(
+                            "Cloud verdict served fight: model_group=%s cost_usd=%s",
+                            verdict_request_info.get("model_group"),
+                            verdict_cost,
+                        )
             decision["presentation_packet"] = packet
             return decision
         else:
