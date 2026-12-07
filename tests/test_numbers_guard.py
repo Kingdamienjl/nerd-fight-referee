@@ -179,6 +179,17 @@ class AnalystPromptTests(unittest.TestCase):
         self.assertIn("ZERO INVENTED NUMBERS", briefing)
         self.assertIn("never convert a qualitative tier into a number", briefing)
 
+    def test_prompt_carries_zero_tier_words(self):
+        # The rewrite's SB tier checker flags tier words in the rewritten
+        # output; the analyst must not seed them (proven by the Dec 7
+        # repro runs: cloud-analyst drafts failed the tier check 3/3).
+        pkt = packet()
+        smoke = smoke_judge_packet(pkt)
+        messages = build_analyst_prompt(pkt, smoke)
+        briefing = "\n".join(m.get("content", "") for m in messages)
+        self.assertIn("ZERO TIER WORDS", briefing)
+        self.assertIn("no 'level'", briefing)
+
 
 class CloudFallbackTests(unittest.IsolatedAsyncioTestCase):
     async def test_cloud_success_serves_cloud(self):
