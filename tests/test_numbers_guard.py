@@ -6,6 +6,12 @@ numbers: "Ken reacts at roughly 860 m/s" and "nearly two million m/s when
 channeling Satsui no Hado") and ACCEPT the other three saved outputs
 (Goku-live, Namor, crossover). Saved data lives in
 data/cloud-analyst-test/ (analyst_*.txt + packet_*.json).
+
+GLM-5.3-Flash regression (2026-12-08 replacement test): all four saved
+GLM analyst outputs in data/glm-flash-test/ must ACCEPT. They restate
+packet probabilities as percentages/odds (70/30, 62 times in 100,
+85 to 15); percent equivalence grounds those exact forms without
+weakening the invented-value rejection above.
 """
 
 import json
@@ -25,6 +31,7 @@ from battlebot.fight.numbers_guard import (
 from battlebot.fight.smoke_judge import smoke_judge_packet
 
 DATA_DIR = Path(__file__).resolve().parents[1] / "data" / "cloud-analyst-test"
+GLM_DATA_DIR = Path(__file__).resolve().parents[1] / "data" / "glm-flash-test"
 
 # (key, expected guardrail outcome, numbers that must be flagged if rejected)
 REGRESSION_CASES = [
@@ -35,9 +42,17 @@ REGRESSION_CASES = [
 ]
 
 
-def _load_saved(key):
-    data = json.loads((DATA_DIR / f"packet_{key}.json").read_text())
-    text = (DATA_DIR / f"analyst_{key}.txt").read_text()
+GLM_REGRESSION_CASES = [
+    "ryu_vs_ken",
+    "goku_vs_vegeta_live",
+    "namor_vs_black_panther",
+    "goku_vs_vegeta_crossover",
+]
+
+
+def _load_saved(key, data_dir=DATA_DIR):
+    data = json.loads((data_dir / f"packet_{key}.json").read_text())
+    text = (data_dir / f"analyst_{key}.txt").read_text()
     return data["packet"], data["smoke"], text
 
 
@@ -143,6 +158,54 @@ class NumbersGuardTests(unittest.TestCase):
             [860.0],
         )
 
+    def test_percent_equivalence_for_probabilities(self):
+        evidence = [
+            json.dumps(
+                {
+                    "winner_probability": 0.7,
+                    "loser_probability": 0.3,
+                    "overall_probability": {"winner": 0.85, "loser": 0.15},
+                }
+            )
+        ]
+        self.assertEqual(
+            ungrounded_numbers("a 70/30 split, 85 to 15 at the top", evidence),
+            [],
+        )
+        # Embedded assignment form (analyst prompt compact evidence).
+        # The denominator is stated in the evidence, as in production.
+        self.assertEqual(
+            ungrounded_numbers(
+                "wins 62 times in 100",
+                ['"winner_probability": 0.62', "out of 100"],
+            ),
+            [],
+        )
+
+    def test_percent_equivalence_is_narrow(self):
+        # An arbitrary packet decimal is not a probability: no percent form.
+        self.assertEqual(
+            ungrounded_numbers("a 70 percent edge", ['{"ratio": 0.7}']),
+            [70.0],
+        )
+        # Percent equivalence is exact, not tolerance-based: 63 does not
+        # ground against a 0.62 probability.
+        self.assertEqual(
+            ungrounded_numbers(
+                "wins 63 times in 100",
+                ['{"winner_probability": 0.62}', "out of 100"],
+            ),
+            [63.0],
+        )
+        # Invented feat values still reject even beside a probability.
+        self.assertEqual(
+            ungrounded_numbers(
+                "reacts at 860 m/s in a 70/30 fight",
+                ['{"winner_probability": 0.7, "loser_probability": 0.3}'],
+            ),
+            [860.0],
+        )
+
     def test_check_numbers_ok_shape(self):
         result = check_numbers("speed 8.23", ["Mach 8.23"])
         self.assertEqual(
@@ -166,6 +229,18 @@ class SavedAnalystRegressionTests(unittest.TestCase):
                 )
                 for value in must_flag:
                     self.assertIn(value, result["ungrounded"], key)
+
+    def test_saved_glm_outputs_guardrail(self):
+        self.assertTrue(GLM_DATA_DIR.is_dir(), f"missing test data dir: {GLM_DATA_DIR}")
+        for key in GLM_REGRESSION_CASES:
+            with self.subTest(key=key):
+                saved_packet, smoke, text = _load_saved(key, GLM_DATA_DIR)
+                messages = build_analyst_prompt(saved_packet, smoke)
+                result = check_numbers(text, _evidence(saved_packet, smoke, messages))
+                self.assertTrue(
+                    result["ok"],
+                    f"{key}: ungrounded={result['ungrounded']}",
+                )
 
 
 class AnalystPromptTests(unittest.TestCase):

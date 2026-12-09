@@ -26,10 +26,20 @@ Matching is approximate with a 2% relative tolerance: the model may round
 a packet literal ("about 8 600 m/s" for the packet's 8660.25, 0.7% off)
 but may not invent a different order of magnitude ("860" is 90% off
 8660.25 and is rejected).
+
+One representation change is also grounded: the exact percent form
+(``value * 100``) of a probability value in [0, 1] carried under a
+probability key in the evidence (``winner_probability``,
+``loser_probability``, ``overall_probability``). GLM-5.3-Flash restates
+0.70/0.30 as "70/30"; that is the same evidence, not an invented figure.
+Percent equivalence is deliberately narrow — arbitrary decimals in the
+packet do not gain a percent form, and the percent form must be exact,
+not merely within the rounding tolerance.
 """
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
@@ -88,6 +98,16 @@ _PHRASE_RE = re.compile(
 )
 # Thousands-grouped ("8 600", "8,600", "1,000,000") or plain ("8660.25").
 _DIGIT_RE = re.compile(r"\d{1,3}(?:[,\s]\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?")
+# Probability assignments embedded in non-JSON evidence (the analyst prompt
+# carries compact evidence as text): "winner_probability": 0.7,
+# loser_probability=0.3, probability: 0.62. The overall_probability object
+# form ({"winner": 0.85, "loser": 0.15}) is covered when the evidence text
+# itself parses as JSON; see _probability_values.
+_PROBABILITY_ASSIGN_RE = re.compile(
+    r"(?:winner|loser|overall)?_?probabilit(?:y|ies)[\"']?\s*[:=]\s*"
+    r"(0(?:\.\d+)?|1(?:\.0+)?|\.\d+)",
+    re.IGNORECASE,
+)
 
 
 def _parse_word_number(text: str) -> float:
@@ -148,6 +168,54 @@ def extract_numbers(text: str) -> list[float]:
     return sorted(found)
 
 
+def _collect_probabilities(node: Any, *, in_probability: bool, found: set[float]) -> None:
+    """Collect numeric values in [0, 1] carried under probability keys."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            key_is_probability = "probab" in str(key).casefold()
+            _collect_probabilities(
+                value,
+                in_probability=in_probability or key_is_probability,
+                found=found,
+            )
+    elif isinstance(node, (list, tuple)):
+        for value in node:
+            _collect_probabilities(
+                value, in_probability=in_probability, found=found
+            )
+    elif in_probability and isinstance(node, (int, float)) and not isinstance(node, bool):
+        value = float(node)
+        if 0.0 <= value <= 1.0:
+            found.add(value)
+
+
+def _probability_values(evidence_texts: list[str]) -> set[float]:
+    """Probability values in [0, 1] stated in the evidence.
+
+    JSON evidence (packet / smoke) is walked structurally so nested
+    ``overall_probability`` objects count; every evidence text is also
+    scanned for explicit probability assignments, which covers the
+    analyst prompt's embedded compact evidence. Arbitrary decimals
+    elsewhere in the packet are NOT probabilities and gain no percent
+    form.
+    """
+    found: set[float] = set()
+    for evidence in evidence_texts:
+        if not evidence:
+            continue
+        try:
+            parsed = json.loads(evidence)
+        except (TypeError, ValueError):
+            parsed = None
+        if parsed is not None:
+            _collect_probabilities(parsed, in_probability=False, found=found)
+        for match in _PROBABILITY_ASSIGN_RE.finditer(evidence):
+            value = float(match.group(1))
+            if 0.0 <= value <= 1.0:
+                found.add(value)
+    return found
+
+
 def _is_grounded(value: float, ground: list[float], tolerance: float) -> bool:
     """True when ``value`` is within ``tolerance`` (relative) of a ground number."""
     for candidate in ground:
@@ -172,10 +240,15 @@ def ungrounded_numbers(
     for evidence in evidence_texts:
         ground.update(extract_numbers(evidence))
     ground_sorted = sorted(ground)
+    # Exact percent forms of stated probabilities only (0.70 -> 70).
+    # Kept separate from the tolerance match so 63 does not ground
+    # against a 0.62 probability merely by being within 2%.
+    percent_forms = {value * 100.0 for value in _probability_values(evidence_texts)}
     return [
         value
         for value in extract_numbers(text)
         if not _is_grounded(value, ground_sorted, tolerance)
+        and not any(abs(value - percent) <= 1e-9 for percent in percent_forms)
     ]
 
 
