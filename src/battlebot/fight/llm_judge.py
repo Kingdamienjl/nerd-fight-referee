@@ -716,7 +716,7 @@ def build_analyst_prompt(packet: dict[str, Any], smoke_baseline: dict[str, Any])
         f"Contender B Physical Viability vs A: {'Effective kinetic strikes' if metrics['physical_damage_effective_b'] else 'Ineffective kinetic strikes; must rely on durability-negation hax'}",
         "RAW LITERAL SIMULATION RULES: Separate energy systems remain distinct. Characters CANNOT absorb, manipulate, or adapt to foreign energies without verified cross-system feats.",
         "ZERO INVENTED POWERS: Do NOT grant powers not listed in the cards (e.g. Flash does NOT have optical invisibility; Hulk does NOT have multilocation or conceptual manipulation).",
-        "ZERO INVENTED NUMBERS: Only use numbers stated in the evidence; never convert a qualitative tier into a number (e.g. do NOT turn 'Massively Hypersonic+' into a m/s figure).",
+        "ZERO INVENTED NUMBERS: Only use numbers stated in the evidence, restated verbatim; never derive ratios or multiples (no 'times faster/stronger'), never convert units, and never use percentages except restating stated probabilities; never convert a qualitative tier into a number (e.g. do NOT turn 'Massively Hypersonic+' into a m/s figure).",
         "ZERO TIER WORDS: Do NOT use tier labels or tier words in your analysis -- no 'level', 'hypersonic', 'relativistic', 'Planet', 'FTL', 'Universe', 'Multiverse', 'subsonic', 'tier', 'city block', or 'country level', and no tier codes. Describe speed and power in plain fight words instead (e.g. 'far faster than sound', 'can destroy a mountain', 'can shatter a world').",
         "==================================================",
         "Compact packet evidence for both contenders:",

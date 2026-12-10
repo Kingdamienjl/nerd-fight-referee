@@ -252,6 +252,10 @@ class AnalystPromptTests(unittest.TestCase):
         # not the system prompt — search every message.
         briefing = "\n".join(m.get("content", "") for m in messages)
         self.assertIn("ZERO INVENTED NUMBERS", briefing)
+        self.assertIn("restated verbatim", briefing)
+        self.assertIn("never derive ratios or multiples", briefing)
+        self.assertIn("never convert units", briefing)
+        self.assertIn("except restating stated probabilities", briefing)
         self.assertIn("never convert a qualitative tier into a number", briefing)
 
     def test_prompt_carries_zero_tier_words(self):
