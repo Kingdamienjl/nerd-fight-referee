@@ -44,6 +44,16 @@ def _webhook_decision(decision: dict) -> dict:
         return decision
     return {**decision, "fighter_cards": cards}
 
+def _is_fallback_decision(decision: dict) -> bool:
+    """True when the judge fell back to a deterministic verdict (no LLM).
+
+    Stomps and cache hits both carry ``diagnostics.fallback == False``;
+    only a genuine LLM failure produces True, so this never blocks a
+    stomp or a cached real fight.
+    """
+    return bool((decision.get("diagnostics") or {}).get("fallback"))
+
+
 async def get_random_or_curated_pair(connection):
     """Fetch an interesting random pair of battle-eligible characters or fallback to classics."""
     try:
@@ -108,8 +118,18 @@ async def run(args):
                     "profile_hashes": packet.get("profile_hashes")
                 })
 
-                # Dispatch proactive fight result to Discord if webhook URL is configured
-                if webhook_url:
+                # Fallback verdicts are never published: a deterministic
+                # verdict is not a real fight, and posting it as one
+                # misleads the channel. The report file written below
+                # still records it, so the canary signal is kept.
+                if _is_fallback_decision(decision):
+                    LOGGER.warning(
+                        "Skipping Discord dispatch: fallback verdict for %s vs %s (reason=%s)",
+                        first,
+                        second,
+                        (decision.get("diagnostics") or {}).get("fallback_reason"),
+                    )
+                elif webhook_url:
                     try:
                         payload = build_discord_webhook_payload(
                             _webhook_decision(decision),
