@@ -16,6 +16,7 @@ from pathlib import Path
 
 from battlebot.common.db import connect_database
 from battlebot.fight.cached_judge import judge_fight_packet_cached
+from battlebot.fight.decision_formatter import fighter_cards
 from battlebot.fight.llm_judge import judge_fight_packet
 from battlebot.fight.personality import details
 from battlebot.fight.smoke_judge import smoke_judge_packet
@@ -25,6 +26,23 @@ from battlebot.web.webhook import build_discord_webhook_payload, dispatch_discor
 
 LOGGER = logging.getLogger(__name__)
 
+
+def _webhook_decision(decision: dict) -> dict:
+    """Attach ``fighter_cards`` for the Discord webhook payload.
+
+    The webhook reads top-level ``fighter_cards``; the raw judge decision
+    carries the cards nested at ``diagnostics.engine_verdict.matchup_card``
+    (live/cache path) or top-level ``matchup_card`` (stomp prefilter).
+    Deriving them here keeps the verdict/cache path untouched.
+    """
+    cards = decision.get("fighter_cards")
+    if not cards:
+        diagnostics = decision.get("diagnostics") or {}
+        engine = diagnostics.get("engine_verdict") or {}
+        cards = fighter_cards(engine) or fighter_cards(decision)
+    if not cards:
+        return decision
+    return {**decision, "fighter_cards": cards}
 
 async def get_random_or_curated_pair(connection):
     """Fetch an interesting random pair of battle-eligible characters or fallback to classics."""
@@ -94,7 +112,7 @@ async def run(args):
                 if webhook_url:
                     try:
                         payload = build_discord_webhook_payload(
-                            decision,
+                            _webhook_decision(decision),
                             contender_a_name=first,
                             contender_b_name=second,
                             custom_note=f"??? **NEW SIMULATED MATCHUP**: `{first}` vs `{second}`!",

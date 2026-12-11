@@ -339,3 +339,97 @@ async def test_cached_wrapper_miss_judges_rewrites_and_stores(monkeypatch):
     assert len(inserts) == 1
     assert inserts[0][11] == "Goku"
     assert inserts[0][12] == "Low Diff"
+
+
+def _engine_verdict_decision():
+    """Mock-shaped decision: cards nested at diagnostics.engine_verdict."""
+    return {
+        "winner": "Chaos Kin",
+        "loser": "Leysritt",
+        "confidence": "strong",
+        "difficulty": "Low Diff",
+        "quick_verdict": "Chaos Kin wins by striking first.",
+        "summary": "Chaos Kin wins by striking first.",
+        "winner_probability": 0.85,
+        "loser_probability": 0.15,
+        "diagnostics": {
+            "cache_hit": False,
+            "fallback": False,
+            "engine_verdict": {
+                "winner": "Chaos Kin",
+                "loser": "Leysritt",
+                "matchup_card": [
+                    {
+                        "name": "Leysritt",
+                        "key_tools": [
+                            "Superhuman Physical Characteristics and Adept using a Halberd",
+                            "Reisenarm",
+                        ],
+                        "best_route": "Leysritt must force the fight into her most reliable opening.",
+                        "risk": "No clean exploitable weakness supplied.",
+                        "style": "packet-defined fighter",
+                    },
+                    {
+                        "name": "Chaos Kin",
+                        "key_tools": [
+                            "Superhuman Physical Characteristics",
+                            "Natural Weaponry",
+                            "Additional Limbs",
+                        ],
+                        "best_route": "Chaos Kin wins by pairing mobility with finishing power.",
+                        "risk": "No clean exploitable weakness supplied.",
+                        "style": "cosmic/reality hax user",
+                    },
+                ],
+            },
+        },
+    }
+
+
+def test_webhook_decision_derives_cards_from_engine_verdict():
+    decision = _engine_verdict_decision()
+    enriched = mock_runner._webhook_decision(decision)
+    assert enriched["fighter_cards"][0]["key_tools"][1] == "Reisenarm"
+    assert enriched["fighter_cards"][1]["key_tools"][:2] == [
+        "Superhuman Physical Characteristics",
+        "Natural Weaponry",
+    ]
+    payload = build_discord_webhook_payload(
+        enriched, contender_a_name="Leysritt", contender_b_name="Chaos Kin"
+    )
+    fields = str(payload["embeds"][0]["fields"])
+    assert "Reisenarm" in fields
+    assert "Natural Weaponry" in fields
+    assert "Chaos Kin wins by pairing mobility with finishing power." in fields
+    assert "Standard combat capabilities" not in fields
+    assert "Presses combat advantages to control the pace." not in fields
+
+
+def test_webhook_decision_without_cards_falls_back_safely():
+    decision = _cached_decision()
+    enriched = mock_runner._webhook_decision(decision)
+    assert "fighter_cards" not in enriched
+    payload = build_discord_webhook_payload(
+        enriched, contender_a_name="Goku", contender_b_name="Vegeta"
+    )
+    fields = str(payload["embeds"][0]["fields"])
+    assert "Standard combat capabilities" in fields
+
+
+async def test_run_passes_fighter_cards_to_webhook(monkeypatch, tmp_path):
+    cached = _cached_decision()
+    cached["diagnostics"] = {
+        "cache_hit": True,
+        "cache_row_id": 34,
+        "fallback": False,
+        "engine_verdict": _engine_verdict_decision()["diagnostics"]["engine_verdict"],
+    }
+    fakes = _patch_run(monkeypatch, tmp_path, cached=cached)
+    try:
+        await mock_runner.run(SimpleNamespace(loop=False, interval=1800))
+    finally:
+        for p in fakes["patches"]:
+            p.stop()
+    assert fakes["payload"].call_count == 2
+    first_decision = fakes["payload"].call_args_list[0].args[0]
+    assert first_decision["fighter_cards"][1]["key_tools"][1] == "Natural Weaponry"
