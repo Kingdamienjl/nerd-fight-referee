@@ -182,6 +182,18 @@ def reconstruct_decision(
               rewritten.get("phase_2") or "",
               rewritten.get("phase_3") or ""]
     quick = rewritten.get("quick_verdict") or ""
+    draft_rs = draft.get("referee_structured_draft") or {}
+    predicted = str(draft_rs.get("predicted_winner") or "").strip()
+    if predicted and winner and predicted.casefold() != str(winner).casefold():
+        # Stored narration was written for the draft's predicted winner,
+        # who is not the stored verdict winner. Serve the verdict's own
+        # summary rather than the loser's case.
+        verdict_summary = str(
+            (draft.get("fight_verdict") or {}).get("summary") or ""
+        ).strip()
+        if verdict_summary:
+            quick = verdict_summary
+            phases = [verdict_summary, "", ""]
     stored_diag = draft.get("diagnostics")
     stored_diag = stored_diag if isinstance(stored_diag, dict) else {}
     diagnostics = dict(stored_diag)
@@ -225,6 +237,35 @@ def _is_rewritable_draft(draft_rs: Any) -> bool:
     return isinstance(draft_rs, dict) and all(draft_rs.get(k) for k in REQUIRED_KEYS)
 
 
+def _resolved_predicted_winner(
+    packet: dict[str, Any], draft_rs: Any
+) -> str | None:
+    """Draft predicted winner as a fighter name, or None when unknown."""
+    predicted = str((draft_rs or {}).get("predicted_winner") or "").strip()
+    if not predicted:
+        return None
+    if predicted.casefold() in ("a", "b"):
+        contender = packet.get("contender_" + predicted.casefold()) or {}
+        return str(contender.get("canonical_name") or "").strip() or None
+    return predicted
+
+
+def _verdict_split(
+    packet: dict[str, Any], decision: dict[str, Any], draft_rs: Any
+) -> bool:
+    """True when the draft prediction and the served verdict disagree.
+
+    The SB rewrite narrates the draft, so on a split its narration argues
+    for the loser under the winner's headline (Dec 13 Teach/Whitebeard,
+    cache row 405). Unknown on either side means no split.
+    """
+    predicted = _resolved_predicted_winner(packet, draft_rs)
+    winner = str(decision.get("winner") or "").strip()
+    if not predicted or not winner:
+        return False
+    return predicted.casefold() != winner.casefold()
+
+
 async def judge_fight_packet_cached(
     packet: dict[str, Any],
     smoke_result: dict[str, Any],
@@ -266,6 +307,28 @@ async def judge_fight_packet_cached(
     if rewritten is None:
         LOGGER.warning("SB rewrite failed; serving local draft")
         return decision
+    if _verdict_split(packet, decision, draft_rs):
+        # The rewrite narrates the draft's predicted winner, who lost the
+        # verdict. Serving it would print the loser's case as the judge's
+        # analysis, and caching it would serve that contradiction forever.
+        # Serve the verdict's own summary instead and store nothing.
+        LOGGER.warning(
+            "analyst/verdict split: draft predicted %s, verdict %s; "
+            "serving verdict summary, not caching narration",
+            draft_rs.get("predicted_winner"), decision.get("winner"),
+        )
+        out = dict(decision)
+        verdict_summary = str(
+            (decision.get("fight_verdict") or {}).get("summary") or ""
+        ).strip()
+        if verdict_summary:
+            out["summary"] = verdict_summary
+            out["quick_verdict"] = verdict_summary
+            out["win_condition"] = verdict_summary
+        diag = dict(decision.get("diagnostics") or {})
+        diag["verdict_split"] = True
+        out["diagnostics"] = diag
+        return out
     out = dict(decision)
     phases = [rewritten["phase_1"], rewritten["phase_2"], rewritten["phase_3"]]
     out["quick_verdict"] = rewritten["quick_verdict"]
@@ -290,9 +353,9 @@ async def judge_fight_packet_cached(
             async with connect_database(database_url) as conn:
                 await _store_cached_row(
                     conn, key,
-                    draft_rs.get("predicted_winner"),
-                    draft_rs.get("difficulty"),
-                    draft_rs.get("confidence"),
+                    out.get("winner") or draft_rs.get("predicted_winner"),
+                    out.get("difficulty") or draft_rs.get("difficulty"),
+                    out.get("confidence") or draft_rs.get("confidence"),
                     draft_artifact, rewritten,
                 )
         except Exception as exc:  # store is best-effort
