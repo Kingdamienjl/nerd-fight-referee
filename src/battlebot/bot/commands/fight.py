@@ -313,18 +313,30 @@ class FightPanelView(discord.ui.View):
         await interaction.response.edit_message(content=view.content(), embed=None, view=view)
 
 
-def fight_detail_payload(decision: dict[str, Any]) -> dict[str, str]:
+def fight_detail_payload(decision: dict[str, Any], *, interim: bool = False) -> dict[str, str]:
     structured = structured_decision_output(decision)
     packet = decision.get("presentation_packet") or {}
     content = personality_details(decision, packet)
-    winner = decision.get("winner") or "Unresolved"
-    difficulty = decision.get("difficulty") or "Unresolved"
+    if interim:
+        # Provisional page shown while the full breakdown generates: label it
+        # as generating, never "Unresolved" (reads as a broken matchup).
+        winner = decision.get("winner") or "generating\u2026"
+        difficulty = decision.get("difficulty") or "generating\u2026"
+        verdict = decision.get("quick_verdict") or (
+            "Full referee breakdown is generating \u2014 the final verdict and "
+            "difficulty will replace this provisional pick in a few minutes."
+        )
+        winner_label = "Provisional pick"
+    else:
+        winner = decision.get("winner") or "Unresolved"
+        difficulty = decision.get("difficulty") or "Unresolved"
+        verdict = decision.get("quick_verdict") or "A matchup-specific verdict is not available yet. Review the evidence before relying on the provisional result."
+        winner_label = "Predicted winner"
     if str(decision.get("verdict_type") or "").casefold() == "stomp_tier_gap":
         difficulty = plain_difficulty_text(difficulty)
-    verdict = decision.get("quick_verdict") or "A matchup-specific verdict is not available yet. Review the evidence before relying on the provisional result."
     return {
         **{key: linked_citations(value, packet) for key, value in content.items()},
-        "quick_verdict": f"**Predicted winner: {winner}**\n**Difficulty: {difficulty}**\n\n" + linked_citations(verdict, packet),
+        "quick_verdict": f"**{winner_label}: {winner}**\n**Difficulty: {difficulty}**\n\n" + linked_citations(verdict, packet),
         "quick_evidence": evidence_brief(packet),
         "full_battle": linked_citations("\n\n".join(content[f"phase_{i}"] for i in range(3)), packet),
         "sources": source_panel(packet),
@@ -460,7 +472,7 @@ async def send_deferred_fight_result(
 ) -> str:
     smoke_result["presentation_packet"] = packet
     initial_embed, _ = build_fight_embed(smoke_result, status="Generating full referee breakdown...")
-    initial_view = FightDetailsView(fight_detail_payload(smoke_result))
+    initial_view = FightDetailsView(fight_detail_payload(smoke_result, interim=True))
     message = await interaction.followup.send(embed=initial_embed, view=initial_view, ephemeral=ephemeral, wait=True)
     stomp_decision = maybe_stomp_decision(packet)
     decision = (
