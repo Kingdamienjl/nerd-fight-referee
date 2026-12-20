@@ -1870,6 +1870,134 @@ def apply_version_scope_default(profile: dict[str, Any]) -> dict[str, Any]:
     return report
 
 
+VERSION_SCOPE_CONVENTION_RULE_ID = "repair_rule:version_scope_primary_convention_v1"
+VERSION_SCOPE_CLEAN_STATS_RULE_ID = "repair_rule:version_scope_clean_stats_v1"
+
+
+def apply_version_scope_convention(profile: dict[str, Any]) -> dict[str, Any]:
+    """Stamped primary-key convention for Fix B refusals (Chris, Dec 20 2026).
+
+    Stage-1 measurement showed the remaining unresolved_version_scope pile
+    is exactly what the strict Fix B rule already refused: the recorded
+    "key" is usually a franchise tag, not a form key, so the profile never
+    recorded which form it is and no unambiguous scoping exists in stored
+    data. Chris chose the convention route over a source-extraction rebuild:
+    attribute the FIRST segment of each piped stat axis to the profile
+    (base/primary form convention, same as the fight packet builder), with
+    provenance stamped on the version_scope record so every convention-
+    scoped profile is findable and the change is reversible from the
+    pre-run snapshot.
+
+    Runs only after apply_version_scope_default and only when the profile
+    is not already evidence-scoped. Refusals preserved: identity-mismatch
+    co-blocker, no key label and no variant key to name, empty first
+    segment. Class (d) profiles (multiple keys, no piped axes, stamp
+    missing, abilities present) get the clean-stats stamp instead: their
+    stats are already scoped, only the evidence record is missing.
+    """
+    report: dict[str, Any] = {
+        "rule": VERSION_SCOPE_CONVENTION_RULE_ID,
+        "fired": False,
+        "key": None,
+        "axes": {},
+        "refused": [],
+    }
+    scope = profile.get("version_scope")
+    if isinstance(scope, dict) and scope.get("evidence_scoped"):
+        report["refused"].append("already_evidence_scoped")
+        return report
+    generation = profile.get("generation")
+    identity_mismatch = "source_identity_mismatch" in (
+        generation.get("ineligible_reasons") or []
+        if isinstance(generation, dict)
+        else []
+    )
+    if identity_mismatch:
+        report["refused"].append("identity_mismatch")
+        return report
+    forms = [
+        form
+        for form in profile.get("forms") or []
+        if isinstance(form, dict) and form.get("source_field") == "keys"
+    ]
+    labels = [str(form.get("name") or "").strip() for form in forms]
+    labels = [label for label in labels if label]
+    variant_key, _variant_origin = _profile_scope_key(profile)
+    key = labels[0] if labels else variant_key
+    if not key:
+        report["refused"].append("no_scope_key")
+        return report
+    report["key"] = key
+    power = profile.get("power_scale")
+    if not isinstance(power, dict):
+        report["refused"].append("no_power_scale")
+        return report
+
+    def _axis_text(axis: str) -> str:
+        entry = power.get(axis)
+        value = entry.get("text") if isinstance(entry, dict) else entry
+        return str(value or "")
+
+    piped = [axis for axis in _VERSION_SCOPE_AXES if "|" in _axis_text(axis)]
+    if not piped:
+        if len(labels) > 1 and profile.get("abilities"):
+            if not isinstance(scope, dict):
+                scope = {}
+            scope.update(
+                {
+                    "evidence_scoped": True,
+                    "scoped_key": key,
+                    "scoped_by": VERSION_SCOPE_CLEAN_STATS_RULE_ID,
+                    "scoped_at": service.utc_now(),
+                    "key_origin": "convention_clean_stats",
+                    "axes": {},
+                    "remaining_piped_axes": [],
+                }
+            )
+            profile["version_scope"] = scope
+            report["fired"] = True
+            report["rule"] = VERSION_SCOPE_CLEAN_STATS_RULE_ID
+        return report
+    for axis in piped:
+        text = _axis_text(axis)
+        parts = [part.strip() for part in text.split("|")]
+        first = parts[0] if parts else ""
+        if not first or "|" in first:
+            report["refused"].append(axis)
+            continue
+        entry = power.get(axis)
+        if isinstance(entry, dict):
+            new_entry = dict(entry)
+            new_entry["text"] = first
+            power[axis] = new_entry
+        else:
+            power[axis] = first
+        report["axes"][axis] = {
+            "method": "primary_segment_convention",
+            "segments": len(parts),
+        }
+    if report["axes"]:
+        report["fired"] = True
+        remaining_piped = [
+            axis for axis in _VERSION_SCOPE_AXES if "|" in _axis_text(axis)
+        ]
+        if not isinstance(scope, dict):
+            scope = {}
+        scope.update(
+            {
+                "evidence_scoped": not remaining_piped,
+                "scoped_key": key,
+                "scoped_by": VERSION_SCOPE_CONVENTION_RULE_ID,
+                "scoped_at": service.utc_now(),
+                "key_origin": "convention_primary_segment",
+                "axes": report["axes"],
+                "remaining_piped_axes": remaining_piped,
+            }
+        )
+        profile["version_scope"] = scope
+    return report
+
+
 async def repair_profile(
     profile_path: Path,
     *,
@@ -2256,6 +2384,7 @@ async def repair_profile(
 
     _collapse_duplicate_source_ids(profile)
     apply_version_scope_default(profile)
+    apply_version_scope_convention(profile)
     changed = bool(repaired_fields)
     promoted = False
     if not dry_run:
@@ -6238,7 +6367,8 @@ async def recover_profile_evidence(
     if report["recovered_fields"]:
         _collapse_duplicate_source_ids(profile)
         scope_report = apply_version_scope_default(profile)
-        if scope_report.get("fired"):
+        convention_report = apply_version_scope_convention(profile)
+        if scope_report.get("fired") or convention_report.get("fired"):
             report["version_scope_fired"] = True
         if best_attempt is not None and not evidence_quality_blockers(profile):
             apply_primary_profile_state(

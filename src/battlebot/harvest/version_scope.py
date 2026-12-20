@@ -1,4 +1,6 @@
-"""Extract explicitly labelled source versions; never infer ability inheritance."""
+"""Extract source versions; shared-block inheritance only under the
+stamped primary-key convention (Chris, Dec 20 2026), provenance-labelled
+by the caller as shared_block_inherited_v1."""
 import re
 
 
@@ -13,9 +15,32 @@ def labelled_section(text, selected, labels):
     return found[0] if len(found)==1 else None
 
 
-def scope_extracted_fields(fields, selected):
+def _key_labels(fields):
     raw = re.split(r'(?i)\b(?:Name|Origin|Age|Gender|Classification)\s*:', fields.get('keys') or '')[0]
-    labels=[x.strip() for x in raw.split('|') if x.strip()]
+    return [x.strip() for x in raw.split('|') if x.strip()]
+
+
+def shared_block_sections(fields, selected):
+    """Sections that would be inherited whole under the convention.
+
+    A section counts as inherited when the source has multiple keys,
+    no explicit 'Key = ...' block for the selected key, and shared
+    text exists. The variant writer stamps scope_provenance when
+    this is non-empty so inherited powers stay findable.
+    """
+    labels = _key_labels(fields)
+    if not 1 <= len(labels) <= 16 or labels.count(selected) != 1 or len(labels) == 1:
+        return []
+    inherited = []
+    for section in ('powers_and_abilities','standard_equipment','weaknesses'):
+        text = fields.get(section) or ''
+        if text.strip() and not labelled_section(text, selected, labels):
+            inherited.append(section)
+    return inherited
+
+
+def scope_extracted_fields(fields, selected, inherit_shared_block=False):
+    labels=_key_labels(fields)
     if not 1 <= len(labels) <= 16 or labels.count(selected) != 1:
         return None
     scoped={'keys':selected, 'origin':fields.get('origin')}
@@ -33,7 +58,7 @@ def scope_extracted_fields(fields, selected):
     for section in ('powers_and_abilities','standard_equipment','weaknesses'):
         explicit=labelled_section(fields.get(section) or '',selected,labels)
         if explicit:scoped[section]=explicit
-        elif len(labels)==1:scoped[section]=fields.get(section) or ''
+        elif len(labels)==1 or inherit_shared_block:scoped[section]=fields.get(section) or ''
     if not all(scoped.get(k) for k in ('attack_potency','speed','durability','powers_and_abilities')):
         return None
     return scoped

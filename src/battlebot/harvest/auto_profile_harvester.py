@@ -521,10 +521,15 @@ class ProfileHarvester:
         if wiki_source and not (profile.get("variant") or {}).get("variant_name"):
             from dataclasses import replace
 
-            from battlebot.harvest.version_scope import scope_extracted_fields
+            from battlebot.harvest.version_scope import (
+                scope_extracted_fields,
+                shared_block_sections,
+            )
             for form in (profile.get("forms") or [])[:16]:
                 key = form.get("name") or ""
-                scoped_fields = scope_extracted_fields(wiki_source.get("fields") or {}, key)
+                scoped_fields = scope_extracted_fields(
+                    wiki_source.get("fields") or {}, key, inherit_shared_block=True
+                )
                 if not scoped_fields:
                     continue
                 scoped_name = f"{row.name} ({key})"
@@ -539,6 +544,10 @@ class ProfileHarvester:
                 scoped_source = {**wiki_source, "fields": scoped_fields}
                 scoped = build_profile(row=scoped_row, anilist_identity=anilist_identity, igdb_identity=igdb_identity, wiki_source=scoped_source, errors=errors)
                 scoped["variant"].update(source_key=key, evidence_scoped=True)
+                if shared_block_sections(wiki_source.get("fields") or {}, key):
+                    scoped["variant"]["scope_provenance"] = (
+                        "shared_block_inherited_v1"
+                    )
                 scoped["profile_hash"] = stable_hash_without_profile_hash(scoped)
                 target = profile_output_path(self.output_dir if scoped["battle_eligible"] else self.needs_review_dir, scoped_row)
                 if not target.exists():
